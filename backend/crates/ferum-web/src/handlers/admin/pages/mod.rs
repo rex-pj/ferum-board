@@ -1,9 +1,13 @@
 pub mod categories;
 pub mod dashboard;
+pub mod languages;
 pub mod plugins;
+pub mod products;
 pub mod reports;
 pub mod roles;
 pub mod settings;
+pub mod email_templates;
+pub mod storage;
 pub mod themes;
 pub mod threads;
 pub mod users;

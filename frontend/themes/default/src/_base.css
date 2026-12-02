@@ -1,6 +1,25 @@
+/* ── Self-hosted UI font ──────────────────────────────────────────
+   Inter is served from /static/fonts (not Google Fonts) so it complies
+   with the CSP (style-src/font-src 'self') and keeps the app fully
+   self-contained. Single variable file covers weights 400–700. */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url('/static/fonts/inter-latin-variable.woff2') format('woff2');
+}
+
 /* ── Base typography ──────────────────────────────────────────── */
 html {
   scroll-behavior: smooth;
+}
+
+/* The feed's sort/filter links navigate to #feed, so fragment scrolling is no
+   longer a rare event on this site — which makes an unconditional smooth
+   scroll a motion-sensitivity problem rather than a nicety (WCAG 2.3.3). */
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
 }
 
 body {

@@ -15,12 +15,13 @@ use super::super::{require_moderator, ModPageQuery};
 pub async fn reports(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
+    Extension(req_locale): Extension<crate::middleware::locale::RequestLocale>,
     Query(q): Query<ModPageQuery>,
 ) -> Result<impl IntoResponse, PageError> {
     let auth_user = require_page_auth(auth_user)?;
     require_moderator(&auth_user)?;
 
-    let page = q.page.unwrap_or(1).max(1);
+    let page = crate::utils::page_number(q.page).map_err(|_| PageError::NotFound)?;
     let per_page = 20u64;
     let filter = q.status.clone().unwrap_or_default();
     let search = q.q.clone().unwrap_or_default();
@@ -56,8 +57,11 @@ pub async fn reports(
         .collect();
 
     let mut ctx = Context::new();
-    ctx.insert("site", &site_ctx(&state).await);
-    ctx.insert("current_user", &CurrentUserCtx::from(&auth_user));
+    ctx.insert("site", &site_ctx(&state, &req_locale.locale).await);
+    ctx.insert(
+        "current_user",
+        &crate::handlers::pages::with_viewer_timezone(&state, &auth_user, CurrentUserCtx::from(&auth_user)).await,
+    );
     ctx.insert("reports", &reports);
     ctx.insert("pagination", &PaginationCtx::simple(page, per_page, total));
     ctx.insert("filter", &filter);
@@ -66,5 +70,5 @@ pub async fn reports(
     ctx.insert("count_resolved",  &counts.resolved);
     ctx.insert("count_dismissed", &counts.dismissed);
 
-    render_admin(&state, "mod/reports.html", &ctx).await
+    render_admin(&state, &req_locale, "mod/reports.html", ctx).await
 }

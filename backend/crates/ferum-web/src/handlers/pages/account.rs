@@ -1,5 +1,5 @@
 use axum::extract::{Extension, Query, State};
-use axum::response::{IntoResponse, Redirect};
+use axum::response::IntoResponse;
 use tera::Context;
 
 use crate::app_state::AppState;
@@ -10,15 +10,16 @@ use crate::view_models::page_context::{
 };
 use ferum_domain::models::ThreadStatus;
 
-use super::{active_theme, nav_categories_ctx, render_with_theme, user_ctx, PageError, PageQuery};
+use super::{active_theme, login_redirect, nav_categories_ctx, render_with_theme_in, user_ctx, PageError, PageQuery};
 
 pub async fn account(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
+    Extension(req_locale): Extension<crate::middleware::locale::RequestLocale>,
 ) -> Result<impl IntoResponse, PageError> {
     let auth_user = match auth_user {
         Some(u) => u,
-        None => return Ok(Redirect::to("/login?next=/account").into_response()),
+        None => return Ok(login_redirect("/account")),
     };
 
     let prefs = state
@@ -68,13 +69,14 @@ pub async fn account(
         ban_reason: u.ban_reason.clone(),
         banned_until: u.banned_until.map(|t| t.to_rfc3339()),
         warn_count: u.warn_count,
+        is_email_verified: u.is_email_verified,
     });
 
     let current_user = user_ctx(&state, Some(&auth_user)).await;
     let active = active_theme(&state).await;
     let nav_categories = nav_categories_ctx(&state, Some(&auth_user)).await;
     let mut ctx = Context::new();
-    ctx.insert("site", &site_ctx(&state).await);
+    ctx.insert("site", &site_ctx(&state, &req_locale.locale).await);
     ctx.insert("current_user", &current_user);
     ctx.insert("active_theme", &active);
     ctx.insert("preferences", &prefs);
@@ -82,7 +84,7 @@ pub async fn account(
     ctx.insert("account_status", &account_status);
     ctx.insert("nav_categories", &nav_categories);
 
-    render_with_theme(&state, &active, "app/account.html", &ctx)
+    render_with_theme_in(&state, &req_locale, &active, "app/account.html", ctx)
         .await
         .map(IntoResponse::into_response)
 }
@@ -90,14 +92,15 @@ pub async fn account(
 pub async fn notifications(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
+    Extension(req_locale): Extension<crate::middleware::locale::RequestLocale>,
     Query(q): Query<PageQuery>,
 ) -> Result<impl IntoResponse, PageError> {
     let auth_user = match auth_user {
         Some(u) => u,
-        None => return Ok(Redirect::to("/login?next=/notifications").into_response()),
+        None => return Ok(login_redirect("/notifications")),
     };
 
-    let page = q.page.unwrap_or(1).max(1);
+    let page = crate::utils::page_number(q.page).map_err(|_| PageError::NotFound)?;
     let per_page = 20u64;
 
     let (notifs, total) = state
@@ -119,14 +122,14 @@ pub async fn notifications(
     let active = active_theme(&state).await;
     let nav_categories = nav_categories_ctx(&state, Some(&auth_user)).await;
     let mut ctx = Context::new();
-    ctx.insert("site", &site_ctx(&state).await);
+    ctx.insert("site", &site_ctx(&state, &req_locale.locale).await);
     ctx.insert("current_user", &user_ctx(&state, Some(&auth_user)).await);
     ctx.insert("active_theme", &active);
     ctx.insert("notifications", &notif_ctx);
     ctx.insert("pagination", &PaginationCtx::simple(page, per_page, total));
     ctx.insert("nav_categories", &nav_categories);
 
-    render_with_theme(&state, &active, "app/notifications.html", &ctx)
+    render_with_theme_in(&state, &req_locale, &active, "app/notifications.html", ctx)
         .await
         .map(IntoResponse::into_response)
 }
@@ -134,14 +137,15 @@ pub async fn notifications(
 pub async fn bookmarks(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
+    Extension(req_locale): Extension<crate::middleware::locale::RequestLocale>,
     Query(q): Query<PageQuery>,
 ) -> Result<impl IntoResponse, PageError> {
     let auth_user = match auth_user {
         Some(u) => u,
-        None => return Ok(Redirect::to("/login?next=/bookmarks").into_response()),
+        None => return Ok(login_redirect("/bookmarks")),
     };
 
-    let page = q.page.unwrap_or(1).max(1);
+    let page = crate::utils::page_number(q.page).map_err(|_| PageError::NotFound)?;
     let per_page = 20u64;
 
     let (bmarks, total) = state.bookmark.list(&auth_user, page, per_page).await?;
@@ -158,6 +162,11 @@ pub async fn bookmarks(
                 author_display_name: t.author_display_name.clone().unwrap_or_else(|| author.clone()),
                 author_avatar_url: t.author_avatar_url.clone(),
                 category_slug: t.category_slug.clone(),
+                is_review: t.category_slug == ferum_application::usecases::category_usecase::REVIEWS_CATEGORY_SLUG,
+                review_overall: None,
+                review_product_image: None,
+                review_product_name: None,
+                review_product_slug: None,
                 category_name: t.category_name.clone().unwrap_or_default(),
                 reply_count: t.reply_count,
                 view_count: t.view_count,
@@ -181,14 +190,14 @@ pub async fn bookmarks(
     let active = active_theme(&state).await;
     let nav_categories = nav_categories_ctx(&state, Some(&auth_user)).await;
     let mut ctx = Context::new();
-    ctx.insert("site", &site_ctx(&state).await);
+    ctx.insert("site", &site_ctx(&state, &req_locale.locale).await);
     ctx.insert("current_user", &user_ctx(&state, Some(&auth_user)).await);
     ctx.insert("active_theme", &active);
     ctx.insert("threads", &threads);
     ctx.insert("pagination", &PaginationCtx::simple(page, per_page, total));
     ctx.insert("nav_categories", &nav_categories);
 
-    render_with_theme(&state, &active, "app/bookmarks.html", &ctx)
+    render_with_theme_in(&state, &req_locale, &active, "app/bookmarks.html", ctx)
         .await
         .map(IntoResponse::into_response)
 }

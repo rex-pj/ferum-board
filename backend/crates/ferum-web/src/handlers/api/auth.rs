@@ -18,6 +18,7 @@ use ferum_application::usecases::auth_usecase::{
 
 pub async fn register(
     State(state): State<AppState>,
+    Extension(locale): Extension<ferum_domain::Locale>,
     Json(body): Json<RegisterRequest>,
 ) -> HandlerResult<impl IntoResponse> {
     body.validate()
@@ -29,6 +30,10 @@ pub async fn register(
             username: body.username,
             email: body.email,
             password: body.password,
+            // The language they were reading the site in when they signed up —
+            // the only signal available for a brand-new account with no stored
+            // preference, and the verification email is the first thing they get.
+            locale,
         })
         .await?;
 
@@ -54,18 +59,31 @@ pub async fn login(
         .await?;
 
     let mut headers = HeaderMap::new();
-    headers.insert(
-        header::SET_COOKIE,
-        crate::utils::refresh_token_cookie(&state, &result.refresh_token)
-            .parse()
-            .unwrap(),
+    crate::utils::set_cookie(
+        &mut headers,
+        &crate::utils::refresh_token_cookie(&state, &result.refresh_token),
     );
-    headers.append(
-        header::SET_COOKIE,
-        crate::utils::access_token_cookie(&state, &result.access_token)
-            .parse()
-            .unwrap(),
+    crate::utils::append_cookie(
+        &mut headers,
+        &crate::utils::access_token_cookie(&state, &result.access_token),
     );
+
+    // Refresh the locale cookie from the account's stored preference, so signing
+    // in on a new device brings the chosen language with it. A user who has never
+    // chosen gets the cookie cleared rather than pinned, leaving them on
+    // Accept-Language negotiation.
+    match state.user.get_preferences_by_id(result.user.id).await {
+        Ok(prefs) => {
+            let cookie = match prefs.locale {
+                Some(locale) => crate::utils::locale_cookie(&state, locale.as_str()),
+                None => crate::utils::clear_locale_cookie(&state),
+            };
+            crate::utils::append_cookie(&mut headers, &cookie);
+        }
+        // A preferences read failure must not block a valid login; the user just
+        // keeps whatever language the cookie already said.
+        Err(e) => tracing::warn!(error = %e, "could not load locale preference at login"),
+    }
 
     Ok((
         StatusCode::OK,
@@ -82,19 +100,25 @@ pub async fn logout(
     headers: HeaderMap,
 ) -> HandlerResult<impl IntoResponse> {
     if let Some(user) = auth_user {
-        if let Some(token) = extract_refresh_cookie(&headers) {
-            state.auth.logout(user.id, &token).await?;
+        // Revoke the access token unconditionally. Previously this whole block
+        // was nested inside the refresh-cookie check, so a logout sent without
+        // that cookie — expired, or a client holding only the access token —
+        // cleared cookies browser-side and revoked nothing at all: the access
+        // token stayed valid for the rest of its lifetime.
+        match extract_refresh_cookie(&headers) {
+            Some(token) => state.auth.logout(user.id, &token).await?,
+            None => state.auth.logout_all(user.id).await?,
         }
     }
 
     let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(
-        header::SET_COOKIE,
-        crate::utils::clear_access_token_cookie(&state).parse().unwrap(),
+    crate::utils::set_cookie(
+        &mut resp_headers,
+        &crate::utils::clear_access_token_cookie(&state),
     );
-    resp_headers.append(
-        header::SET_COOKIE,
-        crate::utils::clear_refresh_token_cookie(&state).parse().unwrap(),
+    crate::utils::append_cookie(
+        &mut resp_headers,
+        &crate::utils::clear_refresh_token_cookie(&state),
     );
 
     Ok((StatusCode::NO_CONTENT, resp_headers))
@@ -167,11 +191,9 @@ pub async fn refresh(
     let RefreshResult { access_token } = state.auth.refresh_access_token(&refresh_token).await?;
 
     let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(
-        header::SET_COOKIE,
-        crate::utils::access_token_cookie(&state, &access_token)
-            .parse()
-            .unwrap(),
+    crate::utils::set_cookie(
+        &mut resp_headers,
+        &crate::utils::access_token_cookie(&state, &access_token),
     );
 
     // Access token is delivered only via httpOnly cookie — never in the body.

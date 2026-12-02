@@ -2,10 +2,13 @@
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
+use ferum_application::constants::{as_mb, MAX_PLUGIN_PACKAGE_BYTES};
 use ferum_application::shared::AppError;
 
-const MAX_PACKAGE_SIZE: usize = 50 * 1024 * 1024; // 50 MB
-const MAX_EXTRACTED_SIZE: u64 = 200 * 1024 * 1024; // 200 MB
+/// The figure the error message quotes. `MAX_EXTRACTED_SIZE` is derived from it
+/// rather than divided back down, so the limit and the message cannot drift.
+const MAX_EXTRACTED_MB: u64 = 200;
+const MAX_EXTRACTED_SIZE: u64 = MAX_EXTRACTED_MB * 1024 * 1024;
 const MAX_FILES: usize = 1000;
 
 /// Extract a .fpkg (ZIP archive) into `plugins_dir/{slug}/`.
@@ -17,11 +20,11 @@ pub fn extract(
     plugins_dir: &Path,
     slug: &str,
 ) -> Result<PathBuf, AppError> {
-    if package_bytes.len() > MAX_PACKAGE_SIZE {
-        return Err(AppError::unprocessable(&format!(
-            "Package too large. Maximum size is {}MB",
-            MAX_PACKAGE_SIZE / 1024 / 1024
-        )));
+    if package_bytes.len() > MAX_PLUGIN_PACKAGE_BYTES {
+        return Err(AppError::invalid_with(
+            "package_too_large",
+            [("limit_mb", as_mb(MAX_PLUGIN_PACKAGE_BYTES).into())],
+        ));
     }
 
     let cursor = std::io::Cursor::new(package_bytes.as_ref());
@@ -60,7 +63,7 @@ pub fn extract(
 
         let raw_path = file
             .enclosed_name()
-            .ok_or_else(|| AppError::unprocessable("Archive contains unsafe path (path traversal attempt)"))?;
+            .ok_or_else(|| AppError::invalid("archive_unsafe_path"))?;
 
         // Reject absolute paths and path traversal
         if raw_path.components().any(|c| {
@@ -69,18 +72,14 @@ pub fn extract(
                 std::path::Component::RootDir | std::path::Component::ParentDir
             )
         }) {
-            return Err(AppError::unprocessable(
-                "Archive contains path traversal (../) — rejected",
-            ));
+            return Err(AppError::invalid("archive_path_traversal"));
         }
 
         let target_path = plugin_dir.join(&raw_path);
 
         // Ensure the target path is still inside plugin_dir (double-check)
         if !target_path.starts_with(&plugin_dir) {
-            return Err(AppError::unprocessable(
-                "Archive entry escapes plugin directory",
-            ));
+            return Err(AppError::invalid("archive_entry_escapes_dir"));
         }
 
         if file.is_dir() {
@@ -107,7 +106,7 @@ pub fn extract(
                 let _ = std::fs::remove_dir_all(&plugin_dir);
                 return Err(AppError::unprocessable(&format!(
                     "Extracted size exceeds maximum ({}MB)",
-                    MAX_EXTRACTED_SIZE / 1024 / 1024
+                    MAX_EXTRACTED_MB
                 )));
             }
             total_extracted += content.len() as u64;
@@ -120,9 +119,7 @@ pub fn extract(
     // Verify plugin.toml exists after extraction
     if !plugin_dir.join("plugin.toml").exists() {
         let _ = std::fs::remove_dir_all(&plugin_dir);
-        return Err(AppError::unprocessable(
-            "Archive does not contain plugin.toml at root level",
-        ));
+        return Err(AppError::invalid("archive_missing_manifest"));
     }
 
     Ok(plugin_dir)

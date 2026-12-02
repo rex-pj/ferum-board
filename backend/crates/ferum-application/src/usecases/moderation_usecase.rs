@@ -5,11 +5,14 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::constants::MAX_BAN_REASON_LEN;
+use crate::constants::{MAX_BAN_REASON_LEN, MAX_TEMP_BAN_DAYS};
 use crate::dto::ReportWithContext;
 use crate::event_bus::EventPublisher;
 use crate::permission::PermissionChecker;
-use crate::ports::{CacheService, HookContext, HookDecision, NullPluginRuntime, PluginHookRuntime};
+use crate::ports::{
+    CacheService, HookContext, HookDecision, NullPluginRuntime, PermissionResolver,
+    PluginHookRuntime,
+};
 use crate::shared::{AppError, OptionExt};
 use ferum_domain::events::ForumEvent;
 use ferum_domain::models::audit_log::AuditLog;
@@ -21,6 +24,7 @@ use ferum_domain::repositories::post_repository::PostRepository;
 use ferum_domain::repositories::report_repository::{ReportRepository, ReportStatusCounts};
 use ferum_domain::repositories::thread_repository::ThreadRepository;
 use ferum_domain::repositories::user_repository::{UpdateUser, UserRepository};
+use ferum_domain::repositories::user_role_repository::UserRoleRepository;
 use ferum_domain::AuthUser;
 
 pub struct ModerationUseCase {
@@ -33,9 +37,24 @@ pub struct ModerationUseCase {
     pub event_bus: Arc<dyn EventPublisher>,
     pub cache: Arc<dyn CacheService>,
     pub plugin_runtime: Arc<dyn PluginHookRuntime>,
+    /// The target's role assignments, and the resolver that turns them into
+    /// permission keys. Together they answer the one question `warn_user` and
+    /// `temp_ban` could not previously ask: *is the person I am about to act on
+    /// also staff?*
+    ///
+    /// Optional so the existing test builders and any caller that only reads
+    /// reports keep compiling. When absent the staff check cannot run and is
+    /// skipped — `startup.rs` always supplies both, so that degradation is a
+    /// test-harness affordance, not a production path.
+    user_roles: Option<Arc<dyn UserRoleRepository>>,
+    permission_resolver: Option<Arc<dyn PermissionResolver>>,
 }
 
 impl ModerationUseCase {
+    // Constructor injection: every argument is a port this use case depends on.
+    // Bundling them into a params struct would just move the same list one file
+    // away and add a type whose only purpose is to carry it.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         reports: Arc<dyn ReportRepository>,
         posts: Arc<dyn PostRepository>,
@@ -56,12 +75,102 @@ impl ModerationUseCase {
             event_bus,
             cache,
             plugin_runtime: Arc::new(NullPluginRuntime),
+            user_roles: None,
+            permission_resolver: None,
         }
     }
 
     pub fn with_plugin_runtime(mut self, runtime: Arc<dyn PluginHookRuntime>) -> Self {
         self.plugin_runtime = runtime;
         self
+    }
+
+    /// Both together, because the staff check needs both and having one without
+    /// the other can only silently skip it.
+    pub fn with_staff_lookup(
+        mut self,
+        user_roles: Arc<dyn UserRoleRepository>,
+        permission_resolver: Arc<dyn PermissionResolver>,
+    ) -> Self {
+        self.user_roles = Some(user_roles);
+        self.permission_resolver = Some(permission_resolver);
+        self
+    }
+
+    /// Whether `actor` may moderate `target_id`. Nobody moderates themselves,
+    /// and only an admin may act on staff.
+    ///
+    /// "Staff" is decided by resolved **permissions**, not role slug — a custom
+    /// role carrying `admin.users` or any `moderation.*` counts, which a slug
+    /// comparison would miss. Category-scoped grants count too.
+    async fn require_may_moderate(
+        &self,
+        actor: &AuthUser,
+        target_id: Uuid,
+        attempted: &str,
+    ) -> Result<(), AppError> {
+        use ferum_domain::models::role::perm;
+
+        if actor.id == target_id {
+            return Err(self.record_refusal(actor, target_id, attempted, "cannot_moderate_self").await);
+        }
+
+        // Admins may act on anyone but themselves.
+        if actor.has_perm(perm::ADMIN_USERS) {
+            return Ok(());
+        }
+
+        let (Some(user_roles), Some(resolver)) =
+            (self.user_roles.as_ref(), self.permission_resolver.as_ref())
+        else {
+            return Ok(());
+        };
+
+        const STAFF_PERMS: [&str; 5] = [
+            perm::ADMIN_USERS,
+            perm::MOD_VIEW_REPORTS,
+            perm::MOD_RESOLVE,
+            perm::MOD_WARN,
+            perm::MOD_BAN_TEMP,
+        ];
+
+        let assignments = user_roles.list_for_user(target_id).await?;
+        let global = resolver.resolve_global(&assignments).await;
+        let scoped = resolver.resolve_category(&assignments).await;
+
+        let target_is_staff = STAFF_PERMS.iter().any(|p| global.contains(*p))
+            || scoped.values().any(|s| STAFF_PERMS.iter().any(|p| s.contains(*p)));
+
+        if target_is_staff {
+            return Err(self.record_refusal(actor, target_id, attempted, "cannot_moderate_staff").await);
+        }
+        Ok(())
+    }
+
+    /// Audits a refused moderation attempt and returns the error to raise.
+    ///
+    /// Only the two RANK refusals reach here, not every `permission_denied` —
+    /// neither is reachable by clicking, so one means a hand-built request.
+    /// Returning the error keeps refusing and recording inseparable. The write
+    /// is best-effort: an audit outage must not turn a refusal into a 500.
+    async fn record_refusal(
+        &self,
+        actor: &AuthUser,
+        target_id: Uuid,
+        attempted: &str,
+        reason: &'static str,
+    ) -> AppError {
+        self.audit_log_repo
+            .append(AuditLog::user_action(
+                actor.id,
+                "moderation.refused",
+                "user",
+                target_id,
+                Some(serde_json::json!({ "attempted": attempted, "reason": reason })),
+            ))
+            .await
+            .ok();
+        AppError::forbidden(reason)
     }
 
     // ─── Report creation (any authenticated member) ───────────────────────────
@@ -81,7 +190,7 @@ impl ModerationUseCase {
         }
 
         if cmd.post_id.is_none() && cmd.thread_id.is_none() {
-            return Err(AppError::unprocessable("post_id or thread_id is required"));
+            return Err(AppError::invalid("report_target_required"));
         }
 
         if let Some(post_id) = cmd.post_id {
@@ -103,7 +212,7 @@ impl ModerationUseCase {
         page: u64,
         per_page: u64,
     ) -> Result<(Vec<Report>, u64), AppError> {
-        self.reports.list_by_reporter(actor.id, page, per_page.min(50)).await
+        self.reports.list_by_reporter(actor.id, page, per_page.min(crate::constants::MAX_LIST_PAGE_SIZE)).await
     }
 
     // ─── Report queue (moderator) ─────────────────────────────────────────────
@@ -125,7 +234,7 @@ impl ModerationUseCase {
                 None,
                 cat_ids.as_deref(),
                 page,
-                per_page.min(50),
+                per_page.min(crate::constants::MAX_LIST_PAGE_SIZE),
             )
             .await
     }
@@ -149,7 +258,7 @@ impl ModerationUseCase {
         per_page: u64,
     ) -> Result<(Vec<Report>, u64), AppError> {
         PermissionChecker::can_manage_users(actor)?;
-        self.reports.list_all(status, target_type, q, None, page, per_page.min(50)).await
+        self.reports.list_all(status, target_type, q, None, page, per_page.min(crate::constants::MAX_LIST_PAGE_SIZE)).await
     }
 
     #[tracing::instrument(skip(self, actor), fields(user_id = %actor.id, page = page))]
@@ -164,46 +273,76 @@ impl ModerationUseCase {
     ) -> Result<(Vec<ReportWithContext>, u64), AppError> {
         PermissionChecker::can_manage_users(actor)?;
         let (reports, total) =
-            self.reports.list_all(status, target_type, q, None, page, per_page.min(50)).await?;
+            self.reports.list_all(status, target_type, q, None, page, per_page.min(crate::constants::MAX_LIST_PAGE_SIZE)).await?;
 
-        let reporter_ids: Vec<Uuid> = reports
-            .iter()
-            .map(|r| r.reporter_id)
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect();
-        let users = self.users.find_many_by_ids(&reporter_ids).await?;
-        let user_map: HashMap<Uuid, String> =
-            users.into_iter().map(|u| (u.id, u.username)).collect();
+        Ok((self.enrich_reports(reports).await?, total))
+    }
 
-        let mut enriched = Vec::with_capacity(reports.len());
-        for report in reports {
-            let reporter_username = user_map
-                .get(&report.reporter_id)
-                .cloned()
-                .unwrap_or_else(|| report.reporter_id.to_string());
-
-            let (thread_slug, thread_title) = if let Some(thread_id) = report.thread_id {
-                match self.threads.find_by_id(thread_id).await? {
-                    Some(t) => (Some(t.slug), Some(t.title)),
-                    None => (None, None),
-                }
-            } else if let Some(post_id) = report.post_id {
-                match self.posts.find_by_id(post_id).await? {
-                    Some(p) => match self.threads.find_by_id(p.thread_id).await? {
-                        Some(t) => (Some(t.slug), Some(t.title)),
-                        None => (None, None),
-                    },
-                    None => (None, None),
-                }
-            } else {
-                (None, None)
-            };
-
-            enriched.push(ReportWithContext { report, reporter_username, thread_slug, thread_title });
+    /// Attaches reporter username and target-thread slug/title to a page of reports.
+    ///
+    /// Batched on purpose: at most four queries regardless of page size, where
+    /// the per-row shape cost up to 100 for one moderator screen.
+    ///
+    /// Lookup misses stay misses — a report whose target was deleted still
+    /// yields `(None, None)`.
+    async fn enrich_reports(
+        &self,
+        reports: Vec<Report>,
+    ) -> Result<Vec<ReportWithContext>, AppError> {
+        fn unique(ids: impl Iterator<Item = Uuid>) -> Vec<Uuid> {
+            ids.collect::<std::collections::HashSet<_>>().into_iter().collect()
         }
 
-        Ok((enriched, total))
+        let reporter_ids = unique(reports.iter().map(|r| r.reporter_id));
+        let direct_thread_ids = unique(reports.iter().filter_map(|r| r.thread_id));
+        // `thread_id` wins over `post_id` below, matching the original if/else-if
+        // ordering — a report carrying both is treated as a thread report.
+        let post_ids = unique(
+            reports.iter().filter(|r| r.thread_id.is_none()).filter_map(|r| r.post_id),
+        );
+
+        let (users, direct_threads, posts) = tokio::try_join!(
+            self.users.find_many_by_ids(&reporter_ids),
+            self.threads.find_many_by_ids(&direct_thread_ids),
+            self.posts.find_many_by_ids(&post_ids),
+        )?;
+
+        let user_map: HashMap<Uuid, String> =
+            users.into_iter().map(|u| (u.id, u.username)).collect();
+        let post_thread: HashMap<Uuid, Uuid> =
+            posts.into_iter().map(|p| (p.id, p.thread_id)).collect();
+
+        // Second thread hop: the threads reached only via a reported post. Skip
+        // any already fetched above so a mixed page does not load one twice.
+        let indirect_thread_ids = unique(
+            post_thread.values().copied().filter(|id| !direct_thread_ids.contains(id)),
+        );
+        let thread_map: HashMap<Uuid, (String, String)> = direct_threads
+            .into_iter()
+            .chain(self.threads.find_many_by_ids(&indirect_thread_ids).await?)
+            .map(|t| (t.id, (t.slug, t.title)))
+            .collect();
+
+        Ok(reports
+            .into_iter()
+            .map(|report| {
+                let reporter_username = user_map
+                    .get(&report.reporter_id)
+                    .cloned()
+                    .unwrap_or_else(|| report.reporter_id.to_string());
+
+                let thread_id = report
+                    .thread_id
+                    .or_else(|| report.post_id.and_then(|id| post_thread.get(&id).copied()));
+                // `get(..).cloned()`, not `remove(..)`: two reports on the same
+                // thread must both resolve, so the entry has to survive the first.
+                let (thread_slug, thread_title) = thread_id
+                    .and_then(|id| thread_map.get(&id).cloned())
+                    .map_or((None, None), |(slug, title)| (Some(slug), Some(title)));
+
+                ReportWithContext { report, reporter_username, thread_slug, thread_title }
+            })
+            .collect())
     }
 
     /// Resolves the category a report's target (post or thread) belongs to.
@@ -252,16 +391,16 @@ impl ModerationUseCase {
         }
 
         if report.status != ferum_domain::models::report::ReportStatus::Pending {
-            return Err(AppError::unprocessable("Report has already been resolved"));
+            return Err(AppError::invalid("report_already_resolved"));
         }
-        self.reports.update_status(report_id, status.clone(), actor.id, moderator_notes).await?;
+        self.reports.update_status(report_id, status, actor.id, moderator_notes).await?;
 
         let _ = self.cache.del("stats:dashboard").await;
 
         self.audit_log_repo
             .append(ferum_domain::models::audit_log::AuditLog::user_action(
                 actor.id,
-                &format!("report.{}", format!("{:?}", status).to_lowercase()),
+                format!("report.{}", format!("{:?}", status).to_lowercase()),
                 "report",
                 report_id,
                 None,
@@ -282,13 +421,10 @@ impl ModerationUseCase {
         reason: String,
     ) -> Result<(), AppError> {
         if reason.len() > MAX_BAN_REASON_LEN {
-            return Err(AppError::unprocessable("Reason must be 1 000 characters or fewer"));
+            return Err(AppError::invalid_with("reason_too_long", [("limit", MAX_BAN_REASON_LEN.into())]));
         }
         PermissionChecker::can_warn(actor)?;
-
-        // Prevent warning users who also have warn permission (mods warning mods)
-        // unless actor has admin-level manage_users permission
-        // This is handled by the fact that admins have all permissions
+        self.require_may_moderate(actor, user_id, "user.warn").await?;
 
         self.users.find_by_id(user_id).await?.or_not_found()?;
 
@@ -328,9 +464,31 @@ impl ModerationUseCase {
         until: DateTime<Utc>,
     ) -> Result<(), AppError> {
         if reason.len() > MAX_BAN_REASON_LEN {
-            return Err(AppError::unprocessable("Reason must be 1 000 characters or fewer"));
+            return Err(AppError::invalid_with("reason_too_long", [("limit", MAX_BAN_REASON_LEN.into())]));
         }
         PermissionChecker::can_ban_temp(actor)?;
+
+        // The only thing separating `moderation.ban_temp` from
+        // `admin.ban_permanent`: without it a moderator passes a date centuries
+        // out and bans permanently without holding the permission. In the use
+        // case, not the handler, so it holds for every caller.
+        // `chrono::Duration` spelled out — `Duration` here is `std::time`'s.
+        // A past date writes `is_banned = true` alongside an expiry that has
+        // already gone, and `is_currently_banned()` reads that as not banned. The
+        // ban does nothing while the audit log records one — a moderator gets a
+        // silent no-op and a record that says otherwise.
+        if until <= Utc::now() {
+            return Err(AppError::invalid("ban_until_in_past"));
+        }
+
+        if until > Utc::now() + chrono::Duration::days(MAX_TEMP_BAN_DAYS) {
+            return Err(AppError::invalid_with(
+                "ban_duration_too_long",
+                [("max_days", MAX_TEMP_BAN_DAYS.into())],
+            ));
+        }
+
+        self.require_may_moderate(actor, user_id, "user.ban_temp").await?;
 
         self.users.find_by_id(user_id).await?.or_not_found()?;
 
@@ -375,7 +533,7 @@ impl ModerationUseCase {
                 .await
                 .ok();
         }
-        self.cache.del_prefix(&format!("refresh:{}:", user_id)).await.ok();
+        self.cache.del_prefix(&crate::usecases::refresh_token_prefix(user_id)).await.ok();
 
         // Invalidate user roles cache so next request re-resolves permissions
         self.cache.del(&format!("user:roles:{}", user_id)).await.ok();
@@ -407,7 +565,7 @@ impl ModerationUseCase {
         PermissionChecker::can_view_reports(actor, None)?;
         let cat_ids = actor.permitted_category_ids(ferum_domain::models::role::perm::MOD_VIEW_REPORTS);
         self.reports
-            .list_all(status, target_type, q, cat_ids.as_deref(), page, per_page.min(50))
+            .list_all(status, target_type, q, cat_ids.as_deref(), page, per_page.min(crate::constants::MAX_LIST_PAGE_SIZE))
             .await
     }
 
@@ -427,47 +585,10 @@ impl ModerationUseCase {
         let cat_ids = actor.permitted_category_ids(ferum_domain::models::role::perm::MOD_VIEW_REPORTS);
         let (reports, total) = self
             .reports
-            .list_all(status, target_type, q, cat_ids.as_deref(), page, per_page.min(50))
+            .list_all(status, target_type, q, cat_ids.as_deref(), page, per_page.min(crate::constants::MAX_LIST_PAGE_SIZE))
             .await?;
 
-        let reporter_ids: Vec<Uuid> = reports
-            .iter()
-            .map(|r| r.reporter_id)
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect();
-        let users = self.users.find_many_by_ids(&reporter_ids).await?;
-        let user_map: HashMap<Uuid, String> =
-            users.into_iter().map(|u| (u.id, u.username)).collect();
-
-        let mut enriched = Vec::with_capacity(reports.len());
-        for report in reports {
-            let reporter_username = user_map
-                .get(&report.reporter_id)
-                .cloned()
-                .unwrap_or_else(|| report.reporter_id.to_string());
-
-            let (thread_slug, thread_title) = if let Some(thread_id) = report.thread_id {
-                match self.threads.find_by_id(thread_id).await? {
-                    Some(t) => (Some(t.slug), Some(t.title)),
-                    None => (None, None),
-                }
-            } else if let Some(post_id) = report.post_id {
-                match self.posts.find_by_id(post_id).await? {
-                    Some(p) => match self.threads.find_by_id(p.thread_id).await? {
-                        Some(t) => (Some(t.slug), Some(t.title)),
-                        None => (None, None),
-                    },
-                    None => (None, None),
-                }
-            } else {
-                (None, None)
-            };
-
-            enriched.push(ReportWithContext { report, reporter_username, thread_slug, thread_title });
-        }
-
-        Ok((enriched, total))
+        Ok((self.enrich_reports(reports).await?, total))
     }
 
     pub async fn mod_report_status_counts(
@@ -480,6 +601,12 @@ impl ModerationUseCase {
     }
 
     #[tracing::instrument(skip(self, actor), fields(user_id = %actor.id, page = page))]
+    // Five of these are filter criteria and would read better as an
+    // `AuditLogFilter` struct — the domain already has `AdminThreadFilter` in
+    // that shape. Left as-is here deliberately: that change reaches the
+    // repository trait and its Pg implementation, which does not belong in a
+    // lint-cleanup commit.
+    #[allow(clippy::too_many_arguments)]
     pub async fn list_audit_log(
         &self,
         actor: &AuthUser,
@@ -508,14 +635,14 @@ impl ModerationUseCase {
         };
 
         self.audit_log_repo
-            .list(effective_actor_id, target_type, action_contains, created_from, created_to, page, per_page.min(50))
+            .list(effective_actor_id, target_type, action_contains, created_from, created_to, page, per_page.min(crate::constants::MAX_LIST_PAGE_SIZE))
             .await
     }
 
-    pub async fn search_users<'a>(
+    pub async fn search_users(
         &self,
         actor: &AuthUser,
-        search: Option<&'a str>,
+        search: Option<&str>,
         page: u64,
         per_page: u64,
     ) -> Result<(Vec<ferum_domain::models::User>, u64), AppError> {

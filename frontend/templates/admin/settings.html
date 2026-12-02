@@ -1,4 +1,5 @@
 {% extends "admin/base.html" %}
+{% import "admin/macros.html" as adm %}
 {% block title %}Settings{% endblock %}
 {% block page_title %}Site Settings{% endblock %}
 {% block nav_settings %}active fw-semibold{% endblock %}
@@ -15,23 +16,23 @@
 <ul class="nav nav-tabs mb-4" id="settingsTabs" role="tablist">
   <li class="nav-item" role="presentation">
     <button class="nav-link active" data-bs-toggle="tab" data-bs-target="#tab-general"
-            type="button" role="tab">General</button>
+            type="button" role="tab">{{ t(k="adm-general") }}</button>
   </li>
   <li class="nav-item" role="presentation">
     <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-email"
-            type="button" role="tab">Email</button>
+            type="button" role="tab">{{ t(k="adm-email") }}</button>
   </li>
   <li class="nav-item" role="presentation">
     <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-content-policy"
-            type="button" role="tab">Content Policy</button>
+            type="button" role="tab">{{ t(k="adm-content-policy") }}</button>
   </li>
   <li class="nav-item" role="presentation">
     <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-security"
-            type="button" role="tab">Security</button>
+            type="button" role="tab">{{ t(k="adm-security") }}</button>
   </li>
   <li class="nav-item" role="presentation">
     <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-webhooks"
-            type="button" role="tab">Webhooks</button>
+            type="button" role="tab">{{ t(k="adm-webhooks") }}</button>
   </li>
 </ul>
 
@@ -43,33 +44,124 @@
   <div class="tab-pane fade show active" id="tab-general" role="tabpanel">
     <div class="row g-4">
 
-      {# ── Branding ─────────────────────────────────────────────── #}
+      {# ── Site Identity ─────────────────────────────────────────────
+         The name, then the two lines of prose that appear beside it.
+
+         Three space decisions worth keeping. The name is `col-md-6`, not `col-md-8`:
+         nothing sits beside it, and a wider field only makes the empty half read as a
+         missing column. The section divider is a `border-top` on the label row rather
+         than an `<hr>`, which spends no row of its own. And the fallback note is
+         stated ONCE next to that label instead of once per pane — it says the same
+         thing in every pane, and per-pane copy also made the card resize on switch
+         because the source pane's line was shorter. #}
       <div class="col-12">
         <div class="card">
-          <div class="card-header fw-semibold">Branding</div>
+          <div class="card-header fw-semibold">{{ t(k="adm-site-identity") }}</div>
+          <div class="card-body">
+            <div class="row g-3">
+              <div class="col-md-6">
+                <label class="form-label" for="cfg-site_name">{{ t(k="adm-site-name") }}</label>
+                <input type="text" id="cfg-site_name" class="form-control"
+                       value="{{ config.site_name | default(value='') }}" required maxlength="100">
+                <div class="form-text">{{ t(k="adm-site-name-help") }}</div>
+              </div>
+            </div>
+
+            <div class="d-flex flex-wrap gap-2 align-items-center justify-content-between
+                        border-top pt-3 mt-4 mb-3">
+              <div class="d-flex flex-wrap align-items-baseline gap-2">
+                <h6 class="mb-0 text-body-secondary text-uppercase adm-section-label">
+                  {{ t(k="adm-slogan-and-tagline") }}
+                </h6>
+                {% if site_copy | length > 1 %}
+                <span class="form-text mb-0">
+                  {{ t(k="adm-languages-fall-back-to-the-one-marked-fallback") }}
+                </span>
+                {% endif %}
+              </div>
+              {% if site_copy | length > 1 %}
+              <ul class="nav nav-pills adm-copy-langs" role="tablist">
+                {% for loc in site_copy %}
+                <li class="nav-item" role="presentation">
+                  <button class="nav-link{% if loop.first %} active{% endif %}" type="button" role="tab"
+                          data-bs-toggle="tab" data-bs-target="#copy-pane-{{ loc.tag }}">
+                    {{ loc.name }}
+                    {% if loc.is_source %}
+                    <span class="badge rounded-pill fw-normal ms-1">{{ t(k="adm-fallback") }}</span>
+                    {% endif %}
+                  </button>
+                </li>
+                {% endfor %}
+              </ul>
+              {% endif %}
+            </div>
+
+            {# Every pane's inputs exist in the DOM at all times, so `saveSettings`
+               writes every language in one request and switching tabs never discards
+               an edit. Panes hold nothing but the field row, so they are all the same
+               height and switching language moves nothing. #}
+            <div class="tab-content">
+              {% for loc in site_copy %}
+              <div class="tab-pane fade{% if loop.first %} show active{% endif %}"
+                   id="copy-pane-{{ loc.tag }}" role="tabpanel">
+                <div class="row g-3">
+                  <div class="col-md-6">
+                    {{ adm::copy_field(f=loc.fields.site_slogan,
+                                       label=t(k="adm-slogan"),
+                                       help=t(k="adm-short-text-shown-beside-the-logo"),
+                                       placeholder=t(k="adm-your-space-your-rules"),
+                                       maxlength=100, is_source=loc.is_source, lang=loc.tag) }}
+                  </div>
+                  <div class="col-md-6">
+                    {{ adm::copy_field(f=loc.fields.site_tagline,
+                                       label=t(k="adm-tagline"),
+                                       help=t(k="adm-shown-in-page-meta-descriptions-seo"),
+                                       placeholder=t(k="adm-a-modern-self-hosted-forum"),
+                                       maxlength=255, is_source=loc.is_source, lang=loc.tag) }}
+                  </div>
+                </div>
+              </div>
+              {% endfor %}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {# ── Branding ─────────────────────────────────────────────────
+         Two columns, two blocks deep each: the wordmark on the left (upload, then the
+         URL it wrote), the small marks on the right (favicon, then the accent colour).
+
+         The colour used to sit in a full-width row of its own below both, which left
+         two voids at once — the favicon column ended a block early, and the colour's
+         220px control had the rest of a 12-wide row to itself. Filling the shorter
+         column with it closes both and costs no row. Its `adm-section-label` puts it at
+         the same level as LOGO and FAVICON, so it reads as a third peer rather than as
+         something belonging to the favicon above it. #}
+      <div class="col-12">
+        <div class="card">
+          <div class="card-header fw-semibold">{{ t(k="adm-branding") }}</div>
           <div class="card-body">
             <div class="row g-4">
 
-              {# Logo #}
               <div class="col-md-6">
-                <h6 class="mb-3 text-body-secondary text-uppercase adm-section-label">Logo</h6>
+                <h6 class="mb-3 text-body-secondary text-uppercase adm-section-label">{{ t(k="adm-logo") }}</h6>
 
                 <div class="d-flex gap-3 align-items-start mb-3">
                   <div id="logo-preview-wrap"
                        class="border rounded d-flex align-items-center justify-content-center bg-body-secondary flex-shrink-0"
                        style="width:72px;height:72px;overflow:hidden">
                     {% if config.logo_url %}
-                      <img id="logo-preview" src="{{ config.logo_url }}" alt="Logo"
+                      <img id="logo-preview" src="{{ config.logo_url }}" alt="{{ t(k='adm-logo') }}"
                            style="max-width:100%;max-height:100%;object-fit:contain">
                     {% else %}
                       <i class="fa-solid fa-image text-muted fa-xl"></i>
                     {% endif %}
                   </div>
                   <div class="flex-grow-1 min-width-0">
-                    <div class="text-muted small mb-2">Current</div>
+                    <div class="text-muted small mb-2">{{ t(k="adm-current") }}</div>
                     <div class="d-flex gap-2 flex-wrap mb-2">
                       <label class="btn btn-sm btn-outline-secondary mb-0" for="logo-file-input">
-                        <i class="fa-solid fa-arrow-up-from-bracket me-1"></i>Choose file
+                        <i class="fa-solid fa-arrow-up-from-bracket me-1"></i>{{ t(k="adm-choose-file") }}
                       </label>
                       <input type="file" id="logo-file-input" accept="image/*" class="d-none"
                              data-branding-upload="logo">
@@ -81,41 +173,46 @@
                       {% endif %}
                     </div>
                     <div class="text-muted" style="font-size:.72rem">
-                      Accepted: JPEG, PNG, WebP, GIF &middot; Max 2 MB
+                      {{ t(k="adm-accepted-jpeg-png-webp-gif-max") }}
                     </div>
                     <div id="logo-status" class="small mt-1"></div>
                   </div>
                 </div>
 
-                <div>
-                  <label class="form-label fw-semibold small" for="cfg-logo_url">Logo URL</label>
-                  <input type="text" id="cfg-logo_url" class="form-control form-control-sm"
+                {# Second block of the left column. Its wrapper and label classes are
+                   identical to the accent colour's in the right column — that is what
+                   makes the two second-row blocks start on the same line. They drifted
+                   once already (one bordered and one not, one `form-control-sm` and one
+                   not), and the misalignment is visible at a glance. #}
+                <div class="border-top pt-3 mt-4">
+                  <label class="form-label text-body-secondary text-uppercase adm-section-label mb-3"
+                         for="cfg-logo_url">{{ t(k="adm-logo-url") }}</label>
+                  <input type="text" id="cfg-logo_url" class="form-control"
                          value="{{ config.logo_url | default(value='') }}"
                          placeholder="https://example.com/logo.png or /files/…">
-                  <div class="form-text">Set automatically on upload, or enter an external URL.</div>
+                  <div class="form-text">{{ t(k="adm-set-automatically-on-upload-or-enter") }}</div>
                 </div>
               </div>
 
-              {# Favicon #}
               <div class="col-md-6">
-                <h6 class="mb-3 text-body-secondary text-uppercase adm-section-label">Favicon</h6>
+                <h6 class="mb-3 text-body-secondary text-uppercase adm-section-label">{{ t(k="adm-favicon") }}</h6>
 
                 <div class="d-flex gap-3 align-items-start mb-3">
                   <div id="favicon-preview-wrap"
                        class="border rounded d-flex align-items-center justify-content-center bg-body-secondary flex-shrink-0"
                        style="width:48px;height:48px;overflow:hidden">
                     {% if config.favicon_url %}
-                      <img id="favicon-preview" src="{{ config.favicon_url }}" alt="Favicon"
+                      <img id="favicon-preview" src="{{ config.favicon_url }}" alt="{{ t(k='adm-favicon') }}"
                            style="max-width:100%;max-height:100%;object-fit:contain">
                     {% else %}
                       <i class="fa-solid fa-star text-muted"></i>
                     {% endif %}
                   </div>
                   <div class="flex-grow-1 min-width-0">
-                    <div class="text-muted small mb-2">Current</div>
+                    <div class="text-muted small mb-2">{{ t(k="adm-current") }}</div>
                     <div class="d-flex gap-2 flex-wrap mb-2">
                       <label class="btn btn-sm btn-outline-secondary mb-0" for="favicon-file-input">
-                        <i class="fa-solid fa-arrow-up-from-bracket me-1"></i>Choose file
+                        <i class="fa-solid fa-arrow-up-from-bracket me-1"></i>{{ t(k="adm-choose-file") }}
                       </label>
                       <input type="file" id="favicon-file-input" accept="image/*,.ico" class="d-none"
                              data-branding-upload="favicon">
@@ -127,10 +224,28 @@
                       {% endif %}
                     </div>
                     <div class="text-muted" style="font-size:.72rem">
-                      Accepted: ICO, SVG, PNG, GIF, JPEG &middot; Max 512 KB
+                      {{ t(k="adm-accepted-ico-svg-png-gif-jpeg") }}
                     </div>
                     <div id="favicon-status" class="small mt-1"></div>
                   </div>
+                </div>
+                {# Second block of the right column — same wrapper and label classes as the
+                   logo URL opposite it, so the two start on the same line. #}
+                <div class="border-top pt-3 mt-4">
+                  <label class="form-label text-body-secondary text-uppercase adm-section-label mb-3"
+                         for="primary-color-hex">{{ t(k="adm-primary-color") }}</label>
+                  <div class="input-group" style="max-width:220px">
+                    <input type="color" id="cfg-primary_color" aria-label="{{ t(k='adm-color-picker') }}"
+                           class="form-control form-control-color flex-shrink-0"
+                           style="width:42px;padding:4px 6px;"
+                           value="{{ config.primary_color | default(value='#0d6efd') }}">
+                    {# No `aria-label` here: the `<label for>` above already names it, and a
+                       redundant one would override the visible text for a screen reader. #}
+                    <input type="text" id="primary-color-hex" class="form-control font-monospace"
+                           maxlength="7" placeholder="#0d6efd"
+                           value="{{ config.primary_color | default(value='#0d6efd') }}">
+                  </div>
+                  <div class="form-text">{{ t(k="adm-applied-as-the-primary-accent-color") }}</div>
                 </div>
               </div>
 
@@ -139,44 +254,38 @@
         </div>
       </div>
 
-      {# ── Site Identity ─────────────────────────────────────────── #}
+      {# The "Homepage hero" panel that used to sit here is gone. The homepage
+         masthead is now the `home-hero` plugin, edited at
+         Admin → Plugins → Home Hero → Configuration. #}
+
+      {# ── Localization ──────────────────────────────────────────── #}
       <div class="col-12">
         <div class="card">
-          <div class="card-header fw-semibold">Site Identity</div>
+          <div class="card-header fw-semibold">{{ t(k="adm-localization") }}</div>
           <div class="card-body">
-            <div class="row g-3">
-              <div class="col-md-5">
-                <label class="form-label" for="cfg-site_name">Site Name</label>
-                <input type="text" id="cfg-site_name" class="form-control"
-                       value="{{ config.site_name | default(value='') }}" required maxlength="100">
-              </div>
-              <div class="col-md-7">
-                <label class="form-label" for="cfg-site_slogan">Slogan</label>
-                <input type="text" id="cfg-site_slogan" class="form-control"
-                       value="{{ config.site_slogan | default(value='') }}"
-                       placeholder="Your space, your rules" maxlength="100">
-                <div class="form-text">Short text shown beside the logo in the header.</div>
-              </div>
-              <div class="col-md-8">
-                <label class="form-label" for="cfg-site_tagline">Tagline</label>
-                <input type="text" id="cfg-site_tagline" class="form-control"
-                       value="{{ config.site_tagline | default(value='') }}"
-                       placeholder="A modern self-hosted forum" maxlength="255">
-                <div class="form-text">Shown in page meta descriptions (SEO).</div>
-              </div>
-              <div class="col-md-4">
-                <label class="form-label" for="cfg-primary_color_hex">Primary Color</label>
-                <div class="input-group">
-                  <input type="color" id="cfg-primary_color" aria-label="Color picker"
-                         class="form-control form-control-color flex-shrink-0"
-                         style="width:42px;padding:4px 6px;"
-                         value="{{ config.primary_color | default(value='#0d6efd') }}">
-                  <input type="text" id="primary-color-hex" class="form-control font-monospace"
-                         maxlength="7" placeholder="#0d6efd"
-                         value="{{ config.primary_color | default(value='#0d6efd') }}">
-                </div>
-                <div class="form-text">Applied as the primary accent color across the entire site.</div>
-              </div>
+            <label class="form-label" for="cfg-reporting_timezone">
+              {{ t(k="adm-reporting-timezone") }}
+            </label>
+            {# A <select>, not a free-text box: the set of valid values is fixed
+               and an IANA name is not something to spell from memory — the exact
+               casing and underscores matter. The full list is added by
+               ferum-utils.js from
+               Intl.supportedValuesOf('timeZone') — rendering ~400 <option>s
+               server-side would bloat every load of this page for data the
+               browser already has. Only UTC and the current value are rendered
+               here, so the control is never empty. #}
+            <select id="cfg-reporting_timezone" class="form-select" style="max-width:320px">
+              <option value="UTC"{% if not config.reporting_timezone or config.reporting_timezone == "UTC" %} selected{% endif %}>UTC</option>
+              {% if config.reporting_timezone and config.reporting_timezone != "UTC" %}
+              <option value="{{ config.reporting_timezone }}" selected>{{ config.reporting_timezone }}</option>
+              {% endif %}
+            </select>
+            <div class="form-text">
+              {{ t(k="adm-reporting-timezone-help") }}
+            </div>
+            <div class="alert alert-warning py-2 small mt-2 mb-0">
+              <i class="fa-solid fa-triangle-exclamation me-1" aria-hidden="true"></i>
+              {{ t(k="adm-reporting-timezone-warning") }}
             </div>
           </div>
         </div>
@@ -185,18 +294,18 @@
       {# ── Registration + Post Approval ──────────────────────────── #}
       <div class="col-md-6">
         <div class="card h-100">
-          <div class="card-header fw-semibold">Registration</div>
+          <div class="card-header fw-semibold">{{ t(k="adm-registration") }}</div>
           <div class="card-body">
             <div class="form-check form-switch mb-2">
               <input class="form-check-input" type="checkbox" role="switch"
                      id="cfg-registration_open"
                      {% if config.registration_open == "true" %}checked{% endif %}>
               <label class="form-check-label fw-semibold" for="cfg-registration_open">
-                Allow new user registration
+                {{ t(k="adm-allow-new-user-registration") }}
               </label>
             </div>
             <p class="text-muted small mb-0">
-              When disabled, the registration page returns 403 and invite links stop working.
+              {{ t(k="adm-when-disabled-the-registration-page-returns") }}
             </p>
           </div>
         </div>
@@ -204,49 +313,47 @@
 
       <div class="col-md-6">
         <div class="card h-100">
-          <div class="card-header fw-semibold">Post Approval Queue</div>
+          <div class="card-header fw-semibold">{{ t(k="adm-post-approval-queue") }}</div>
           <div class="card-body">
             <div class="form-check form-switch mb-2">
               <input class="form-check-input" type="checkbox" role="switch"
                      id="cfg-post_approval_enabled"
                      {% if config.post_approval_enabled == "true" %}checked{% endif %}>
               <label class="form-check-label fw-semibold" for="cfg-post_approval_enabled">
-                Enable global post approval
+                {{ t(k="adm-enable-global-post-approval") }}
               </label>
             </div>
             <p class="text-muted small mb-3">
-              When enabled, posts from users below the selected trust level go to the moderator
-              queue before being published. Individual categories can also be set to
-              <em>Moderated</em> in their settings — this always requires approval regardless
-              of the global toggle.
+              {{ t(k="adm-when-enabled-posts-from-users-below") }}
+              <em>{{ t(k="adm-moderated") }}</em> {{ t(k="adm-in-their-settings-this-always-requires") }}
             </p>
             <div>
               <label class="form-label small" for="cfg-post_approval_min_trust">
-                Minimum trust level to skip queue
+                {{ t(k="adm-minimum-trust-level-to-skip-queue") }}
               </label>
               <select id="cfg-post_approval_min_trust" class="form-select form-select-sm">
                 <option value="new"
                   {% if not config.post_approval_min_trust or config.post_approval_min_trust == "new" %}selected{% endif %}>
-                  New (all users)
+                  {{ t(k="adm-new-all-users") }}
                 </option>
                 <option value="basic"
                   {% if config.post_approval_min_trust == "basic" %}selected{% endif %}>
-                  Basic
+                  {{ t(k="adm-basic") }}
                 </option>
                 <option value="member"
                   {% if config.post_approval_min_trust == "member" %}selected{% endif %}>
-                  Member
+                  {{ t(k="adm-member") }}
                 </option>
                 <option value="regular"
                   {% if config.post_approval_min_trust == "regular" %}selected{% endif %}>
-                  Regular
+                  {{ t(k="adm-regular") }}
                 </option>
                 <option value="leader"
                   {% if config.post_approval_min_trust == "leader" %}selected{% endif %}>
-                  Leader
+                  {{ t(k="adm-leader") }}
                 </option>
               </select>
-              <div class="form-text">Users at or below this level require approval.</div>
+              <div class="form-text">{{ t(k="adm-users-at-or-below-this-level") }}</div>
             </div>
           </div>
         </div>
@@ -255,13 +362,13 @@
       {# ── Content Moderation ────────────────────────────────────── #}
       <div class="col-12">
         <div class="card">
-          <div class="card-header fw-semibold">Content Moderation</div>
+          <div class="card-header fw-semibold">{{ t(k="adm-content-moderation") }}</div>
           <div class="card-body">
-            <label class="form-label" for="cfg-keyword_blacklist">Keyword Blacklist</label>
+            <label class="form-label" for="cfg-keyword_blacklist">{{ t(k="adm-keyword-blacklist") }}</label>
             <textarea id="cfg-keyword_blacklist" class="form-control font-monospace" rows="4"
-                      placeholder="One keyword per line" maxlength="10000">{{ config.keyword_blacklist | default(value='') }}</textarea>
+                      placeholder="{{ t(k='adm-one-keyword-per-line') }}" maxlength="10000">{{ config.keyword_blacklist | default(value='') }}</textarea>
             <div class="form-text">
-              Posts containing these keywords will be flagged for moderator review.
+              {{ t(k="adm-posts-containing-these-keywords-will-be") }}
             </div>
           </div>
         </div>
@@ -271,10 +378,10 @@
 
     <div class="mt-3 d-flex align-items-center gap-3">
       <button class="btn btn-primary" type="button" data-admin-action="save-settings">
-        <i class="fa-solid fa-floppy-disk me-1"></i>Save Settings
+        <i class="fa-solid fa-floppy-disk me-1"></i>{{ t(k="adm-save-settings") }}
       </button>
       <span id="save-spinner" class="text-muted small d-none">
-        <i class="fa-solid fa-spinner fa-spin me-1"></i>Saving…
+        <i class="fa-solid fa-spinner fa-spin me-1"></i>{{ t(k="adm-saving") }}
       </span>
     </div>
 
@@ -285,63 +392,320 @@
   ════════════════════════════════════════════════════════════════ #}
   <div class="tab-pane fade" id="tab-email" role="tabpanel">
 
-    <div class="alert alert-info d-flex gap-2 mb-4" role="alert">
-      <i class="fa-solid fa-circle-info flex-shrink-0 mt-1"></i>
-      <div>
-        SMTP changes are applied immediately for new emails. The initial values are seeded
-        from environment variables on first startup — updating them here overrides the env
-        values without requiring a server restart.
-        <br>
-        If <strong>SMTP Host</strong> is blank, email sending is disabled and new
-        registrations are auto-verified.
+    {# Which provider is live. `mail_provider` comes from the running
+       ReloadableEmailService, not from the stored settings, so it reports what
+       mail actually goes through — including the case where RESEND_API_KEY makes
+       the SMTP card below inert. #}
+    {% if mail_provider == "resend" %}
+      <div class="alert alert-success d-flex gap-2 mb-4" role="alert">
+        <i class="fa-solid fa-circle-check flex-shrink-0 mt-1"></i>
+        <div>
+          <strong>{{ t(k="adm-mail-provider") }}: {{ t(k="adm-mail-provider-resend") }}</strong>
+          <br>
+          {{ t(k="adm-mail-resend-active-smtp-ignored") }}
+        </div>
       </div>
+    {% elif mail_provider == "smtp" %}
+      <div class="alert alert-info d-flex gap-2 mb-4" role="alert">
+        <i class="fa-solid fa-circle-info flex-shrink-0 mt-1"></i>
+        <div>
+          <strong>{{ t(k="adm-mail-provider") }}: {{ t(k="adm-mail-provider-smtp") }}</strong>
+          <br>
+          {{ t(k="adm-smtp-changes-are-applied-immediately-for") }}
+          <br>
+          {{ t(k="adm-smtp-tls-note") }}
+        </div>
+      </div>
+    {% else %}
+      <div class="alert alert-warning d-flex gap-2 mb-4" role="alert">
+        <i class="fa-solid fa-triangle-exclamation flex-shrink-0 mt-1"></i>
+        <div>
+          <strong>{{ t(k="adm-mail-provider") }}: {{ t(k="adm-mail-provider-none") }}</strong>
+          <br>
+          {{ t(k="adm-mail-not-configured") }}
+        </div>
+      </div>
+    {% endif %}
+
+    {# ── Provider selector ─────────────────────────────────────────────
+       These pills both switch the visible panel and SET the provider — they
+       write `cfg-mail_provider` above. Clicking one only stages the change;
+       nothing moves until Save, which is what makes it safe to click through
+       and read the other provider's settings.
+
+       The `Active` badge is therefore a different fact from which pill is
+       selected: it names the provider mail is going through *right now*, read
+       from the running service. The two differ between a click and a save, and
+       whenever a selection cannot be honoured — "Resend selected, no
+       RESEND_API_KEY" reports Disabled rather than lying about Resend.
+
+       This replaced a single SMTP card greyed out whole whenever Resend won: a
+       form showing SMTP fields while claiming they were unused, which is two
+       providers' worth of UI in one panel and told the truth about neither. #}
+    {# The real stored selection. A hidden field because the value has three
+       states (`smtp` / `resend` / `off`) written by two controls — the switch
+       below and the pills — and one field they both write is what keeps them
+       from disagreeing about what will be saved. `saveSettings` picks it up
+       through the `cfg-` prefix like any other setting. #}
+    <input type="hidden" id="cfg-mail_provider"
+           value="{{ config.mail_provider | default(value='smtp') }}">
+
+    {# ── Global on/off ─────────────────────────────────────────────────
+       Above the pills, and outside either provider's card, because it is a
+       global decision. It used to sit inside the SMTP card and was a view over
+       a blank `smtp_host` — so it could not mean anything at all while Resend
+       was the provider, and turning mail off erased a relay you then had to
+       retype. `mail_provider = off` is now an explicit stored value, so the
+       relay survives being switched off. #}
+    <div class="form-check form-switch mb-3">
+      {# Rendered checked server-side as well as synced by JS: without it the
+         switch paints unchecked and then flips once the script runs, which reads
+         as the page changing a setting by itself. #}
+      <input class="form-check-input" type="checkbox" role="switch" id="mail-enabled"
+             {% if config.mail_provider | default(value="smtp") != "off" %}checked{% endif %}>
+      <label class="form-check-label" for="mail-enabled">
+        <span class="fw-semibold">{{ t(k="adm-mail-enable") }}</span>
+        <span class="form-text d-block mt-0">{{ t(k="adm-mail-enable-hint") }}</span>
+      </label>
     </div>
 
-    <div class="card">
-      <div class="card-header fw-semibold">SMTP Configuration</div>
-      <div class="card-body">
-        <div class="row g-3">
-          <div class="col-md-8">
-            <label class="form-label" for="cfg-smtp_host">SMTP Host</label>
-            <input type="text" id="cfg-smtp_host" class="form-control"
-                   value="{{ config.smtp_host | default(value='') }}"
-                   placeholder="smtp.sendgrid.net" maxlength="255">
-            <div class="form-text">Leave blank to disable email sending.</div>
+    {# ── Sender address ────────────────────────────────────────────────
+       Outside both panels, because it applies to whichever provider is
+       selected — putting it in one panel would have meant either duplicating
+       the input (two elements with the same id, so `saveSettings` would read
+       whichever the DOM happened to hand it first) or hiding a global setting
+       behind a provider tab.
+
+       It is also the single largest deliverability factor: SPF and DKIM align
+       against this domain, not against the relay, so moving providers without
+       being able to change it is how mail starts landing in spam. #}
+    <div class="mb-3" style="max-width:28rem">
+      <label class="form-label" for="cfg-from_email">{{ t(k="adm-from-email") }}</label>
+      <input type="email" id="cfg-from_email" class="form-control"
+             value="{{ config.from_email | default(value='') }}"
+             placeholder="{{ t(k='adm-from-email-placeholder') }}" maxlength="255">
+      <div class="form-text">{{ t(k="adm-from-email-hint") }}</div>
+    </div>
+
+    <ul class="nav nav-pills mb-3" id="mail-provider-pills" role="tablist">
+      <li class="nav-item" role="presentation">
+        <button class="nav-link{% if mail_provider != "resend" %} active{% endif %}"
+                data-bs-toggle="pill" data-bs-target="#mail-pane-smtp"
+                type="button" role="tab" aria-controls="mail-pane-smtp">
+          {{ t(k="adm-mail-provider-smtp") }}
+          {% if mail_provider == "smtp" %}
+            <span class="badge bg-success-subtle text-success-emphasis fw-normal ms-1">{{ t(k="adm-mail-active-badge") }}</span>
+          {% endif %}
+        </button>
+      </li>
+      <li class="nav-item" role="presentation">
+        <button class="nav-link{% if mail_provider == "resend" %} active{% endif %}"
+                data-bs-toggle="pill" data-bs-target="#mail-pane-resend"
+                type="button" role="tab" aria-controls="mail-pane-resend">
+          {{ t(k="adm-mail-provider-resend") }}
+          {% if mail_provider == "resend" %}
+            <span class="badge bg-success-subtle text-success-emphasis fw-normal ms-1">{{ t(k="adm-mail-active-badge") }}</span>
+          {% endif %}
+        </button>
+      </li>
+    </ul>
+
+    <div class="tab-content">
+
+    {# ── Resend panel — read-only by nature, not by state ──────────────
+       Nothing here is an input because nothing here is stored in site_config:
+       `ResendEmailService::new` takes RESEND_API_KEY and FROM_EMAIL straight
+       from the environment. A form would imply a save that cannot exist, so
+       this panel's job is to say where the real switches are. #}
+    <div class="tab-pane fade{% if mail_provider == "resend" %} show active{% endif %}"
+         id="mail-pane-resend" role="tabpanel">
+      <div class="card">
+        <div class="card-header fw-semibold d-flex align-items-center gap-2">
+          <span>{{ t(k="adm-resend-configuration") }}</span>
+          {% if mail_provider != "resend" %}
+            <span class="badge text-bg-secondary">{{ t(k="adm-smtp-inactive-badge") }}</span>
+          {% endif %}
+        </div>
+        {# Label above value, matching the SMTP panel's grammar. A `dl` with
+           col-sm-4/8 put every value at 33% and left a gap wide enough to read
+           as a broken row — and it made the two panels look like different
+           products. The env var name is help text under the value, not code
+           trailing a badge: "Not set RESEND_API_KEY" on one line is not a
+           sentence. #}
+        <div class="card-body">
+          <div class="fr-field-group-label">{{ t(k="adm-smtp-credentials") }}</div>
+          <div class="row g-3">
+            <div class="col-md-6">
+              <div class="form-label d-flex align-items-center gap-2">
+                <span>{{ t(k="adm-resend-api-key") }}</span>
+                {% if resend_key_present %}
+                  <span class="badge bg-success-subtle text-success-emphasis fw-normal">
+                    <i class="fa-solid fa-check fa-xs me-1" aria-hidden="true"></i>{{ t(k="adm-secret-saved") }}
+                  </span>
+                {% else %}
+                  <span class="badge bg-secondary-subtle text-secondary-emphasis fw-normal">{{ t(k="adm-secret-not-set") }}</span>
+                {% endif %}
+              </div>
+              <div class="form-text mt-0">{{ t(k="adm-resend-api-key-hint") }}</div>
+            </div>
           </div>
-          <div class="col-md-4">
-            <label class="form-label" for="cfg-smtp_port">Port</label>
-            <input type="number" id="cfg-smtp_port" class="form-control"
-                   value="{{ config.smtp_port | default(value='587') }}"
-                   min="1" max="65535" placeholder="587">
-          </div>
-          <div class="col-md-6">
-            <label class="form-label" for="cfg-smtp_user">Username</label>
-            <input type="text" id="cfg-smtp_user" class="form-control"
-                   value="{{ config.smtp_user | default(value='') }}"
-                   placeholder="apikey or noreply@example.com" maxlength="255">
-          </div>
-          <div class="col-md-6">
-            <label class="form-label" for="cfg-smtp_pass">Password</label>
-            <input type="text" id="cfg-smtp_pass" class="form-control font-monospace"
-                   value=""
-                   autocomplete="off"
-                   maxlength="500"
-                   placeholder="{% if config.smtp_pass %}(set — enter new value to change){% else %}(not set){% endif %}">
-            <div class="form-text">Leave blank to keep the existing password.</div>
-          </div>
+        </div>
+        {# One statement of the state, not two. The header badge already says
+           Inactive; this said "Not in use" as well, in different words. What is
+           left here is the part the badge cannot carry: where the credential
+           comes from, and that selecting Resend without it sends nothing. #}
+        <div class="card-footer small text-muted">
+          <i class="fa-solid fa-circle-info me-1"></i>
+          {% if resend_key_present %}
+            {{ t(k="adm-resend-env-only") }}
+          {% else %}
+            {{ t(k="adm-resend-no-key") }}
+          {% endif %}
         </div>
       </div>
     </div>
 
-    <div class="mt-3 d-flex align-items-center gap-3">
+    {# ── SMTP panel ────────────────────────────────────────────────── #}
+    <div class="tab-pane fade{% if mail_provider != "resend" %} show active{% endif %}"
+         id="mail-pane-smtp" role="tabpanel">
+      <div class="card">
+      <div class="card-header fw-semibold d-flex align-items-center gap-2">
+        <span>{{ t(k="adm-smtp-configuration") }}</span>
+        {% if mail_provider == "resend" %}
+          <span class="badge text-bg-secondary">{{ t(k="adm-smtp-inactive-badge") }}</span>
+        {% endif %}
+      </div>
+      <div class="card-body">
+        {# Still rendered, and still `disabled`, when Resend wins. Two separate
+           reasons, both load-bearing: an operator needs to read what is stored
+           because unsetting RESEND_API_KEY falls back to exactly these values,
+           and `saveSettings` collects every `cfg-*` on the page regardless of
+           which pane is visible — a hidden pane is not an unsubmitted one, so
+           `disabled` is what keeps a save from rebuilding a transport nothing
+           is using. #}
+        {# ── Where to connect ───────────────────────────────────────────
+           Host and port are ONE endpoint, not two settings, so they share one
+           label and one hint. They used to sit in an 8/4 grid above a 6/6
+           credentials grid, which put a column boundary at 66.7% that the row
+           below met at 50% — nothing lined up, and the block read as four
+           unrelated fields shuffled together. As a single input group there is
+           now exactly one internal boundary left on the whole form. #}
+        {# The "Email sending" switch used to sit here. It is now above the
+           provider pills, outside both panels, because it is a global decision:
+           in here it could not mean anything while Resend was the provider. #}
+        <div class="fr-field-group-label">{{ t(k="adm-smtp-relay") }}</div>
+        <label class="form-label" for="cfg-smtp_host">{{ t(k="adm-smtp-server") }}</label>
+        <div class="input-group">
+          <input type="text" id="cfg-smtp_host" class="form-control"
+                 value="{{ config.smtp_host | default(value='') }}"
+                 placeholder="{{ t(k='adm-smtp-host-placeholder') }}" maxlength="255"
+                 aria-label="{{ t(k='adm-smtp-host') }}"
+                 >
+          <span class="input-group-text"
+                aria-hidden="true">:</span>
+          {# Fixed width: a port is at most five digits, and letting it flex to a
+             grid column is what made it as wide as a hostname. #}
+          <input type="number" id="cfg-smtp_port" class="form-control flex-grow-0"
+                 style="width:8rem"
+                 value="{{ config.smtp_port | default(value='587') }}"
+                 min="1" max="65535" placeholder="587"
+                 aria-label="{{ t(k='adm-port') }}"
+                 >
+        </div>
+        <div class="form-text">{{ t(k="adm-smtp-server-hint") }}</div>
+
+        <hr class="my-4">
+
+        {# ── Who to connect as ──────────────────────────────────────── #}
+        <div class="fr-field-group-label">{{ t(k="adm-smtp-credentials") }}</div>
+        <div class="row g-3">
+          <div class="col-md-6">
+            <label class="form-label" for="cfg-smtp_user">{{ t(k="adm-username") }}</label>
+            <input type="text" id="cfg-smtp_user" class="form-control"
+                   value="{{ config.smtp_user | default(value='') }}"
+                   placeholder="{{ t(k='adm-smtp-user-placeholder') }}" maxlength="255"
+                   autocomplete="off">
+            {# "apikey" was in the placeholder as if it were an example address.
+               It is not — it is a literal token SendGrid requires, so it read as
+               a category name rather than a value. Moved into help text, where a
+               provider-specific quirk belongs. This also gives Username a help
+               line, which evens its row height against Password's. #}
+            <div class="form-text">{{ t(k="adm-smtp-user-hint") }}</div>
+          </div>
+          <div class="col-md-6">
+            {# `smtp_pass_set` is a boolean, never the password itself. The page
+               renders the whole site_config table, so the handler strips secrets
+               out of the context and passes presence flags instead — same idea
+               as WebhookResponse.has_secret.
+
+               The flag drives a BADGE beside the label, not the placeholder. A
+               placeholder reading "(not set)" was carrying state, and a
+               placeholder is the wrong carrier for it: it disappears the moment
+               the field is focused — exactly when the operator is deciding
+               whether typing here replaces something — and it is styled as the
+               faintest text on the form. #}
+            <label class="form-label d-flex align-items-center gap-2" for="cfg-smtp_pass">
+              <span>{{ t(k="adm-password") }}</span>
+              {% if smtp_pass_set %}
+                <span class="badge bg-success-subtle text-success-emphasis fw-normal">
+                  <i class="fa-solid fa-check fa-xs me-1" aria-hidden="true"></i>{{ t(k="adm-secret-saved") }}
+                </span>
+              {% else %}
+                <span class="badge bg-secondary-subtle text-secondary-emphasis fw-normal">{{ t(k="adm-secret-not-set") }}</span>
+              {% endif %}
+            </label>
+            {# type=password, not text. This holds an SMTP password or a
+               provider API key and was rendering in the clear on an admin
+               screen. `autocomplete="new-password"` rather than "off" because
+               Chrome ignores "off" and will offer the operator's OWN login
+               password here. #}
+            <div class="fr-password-wrapper">
+              <input type="password" id="cfg-smtp_pass" class="form-control font-monospace"
+                     value=""
+                     autocomplete="new-password"
+                     maxlength="500"
+                     placeholder="{{ t(k='adm-smtp-pass-placeholder') }}"
+                     >
+              <button type="button" class="fr-password-toggle"
+                      aria-label="{{ t(k='adm-show-password') }}">
+                <i class="fa-regular fa-eye" aria-hidden="true"></i>
+              </button>
+            </div>
+            <div class="form-text">{{ t(k="adm-leave-blank-to-keep-the-existing") }}</div>
+          </div>
+        </div>
+      </div>
+      {# The plaintext case is a security posture, not a footnote. It used to
+         render in the same muted grey as the encrypted case, which is the one
+         styling choice guaranteed to keep it unread — the two states say
+         opposite things and should not look identical. #}
+      <div class="card-footer small {% if secrets_encrypted %}text-muted{% else %}text-warning-emphasis bg-warning-subtle{% endif %}">
+        {% if secrets_encrypted %}
+          <i class="fa-solid fa-lock me-1"></i>{{ t(k="adm-secrets-at-rest-encrypted") }}
+        {% else %}
+          <i class="fa-solid fa-triangle-exclamation me-1"></i>{{ t(k="adm-secrets-at-rest-plaintext") }}
+        {% endif %}
+      </div>
+      </div>{# /card #}
+    </div>{# /#mail-pane-smtp #}
+
+    </div>{# /tab-content #}
+
+    <div class="mt-3 d-flex align-items-center gap-3 flex-wrap">
       <button class="btn btn-primary" type="button" data-admin-action="save-settings"
               data-settings-tab="email">
-        <i class="fa-solid fa-floppy-disk me-1"></i>Save Email Settings
+        <i class="fa-solid fa-floppy-disk me-1"></i>{{ t(k="adm-save-email-settings") }}
       </button>
       <span id="save-spinner-email" class="text-muted small d-none">
-        <i class="fa-solid fa-spinner fa-spin me-1"></i>Saving…
+        <i class="fa-solid fa-spinner fa-spin me-1"></i>{{ t(k="adm-saving") }}
       </span>
+      <button class="btn btn-outline-secondary" type="button" data-admin-action="test-email"
+              {% if mail_provider == "disabled" %}disabled{% endif %}>
+        <i class="fa-solid fa-paper-plane me-1"></i>{{ t(k="adm-send-test-email") }}
+      </button>
+      <span id="test-email-result" class="small d-none"></span>
     </div>
+    <div class="form-text mt-2">{{ t(k="adm-test-email-help") }}</div>
 
   </div>{# /tab-email #}
 
@@ -353,10 +717,10 @@
 
       <div class="col-md-6">
         <div class="card h-100">
-          <div class="card-header fw-semibold">Post Edit Window</div>
+          <div class="card-header fw-semibold">{{ t(k="adm-post-edit-window") }}</div>
           <div class="card-body">
             <label class="form-label" for="cfg-post_edit_window_hours">
-              Hours after creation users can edit their own posts/threads
+              {{ t(k="adm-hours-after-creation-users-can-edit") }}
             </label>
             <div class="input-group" style="max-width:200px">
               <input type="number" id="cfg-post_edit_window_hours" class="form-control"
@@ -365,8 +729,7 @@
               <span class="input-group-text">hours</span>
             </div>
             <div class="form-text">
-              Set to <code>0</code> to disallow editing entirely.
-              Moderators can always edit regardless of this window.
+              {{ t(k="adm-set-to") }} <code>0</code> {{ t(k="adm-to-disallow-editing-entirely-moderators-can") }}
             </div>
           </div>
         </div>
@@ -374,10 +737,10 @@
 
       <div class="col-md-6">
         <div class="card h-100">
-          <div class="card-header fw-semibold">Forum Index</div>
+          <div class="card-header fw-semibold">{{ t(k="adm-forum-index") }}</div>
           <div class="card-body">
             <label class="form-label" for="cfg-forum_index_threads_per_category">
-              Recent threads shown per category on the home page
+              {{ t(k="adm-recent-threads-shown-per-category-on") }}
             </label>
             <div class="input-group" style="max-width:200px">
               <input type="number" id="cfg-forum_index_threads_per_category" class="form-control"
@@ -389,14 +752,60 @@
         </div>
       </div>
 
+      {# Every id here must also appear in CONFIG_WRITABLE_KEYS — see the note
+         on that constant. `settings_template_contract.rs` fails the build if it
+         does not, because the failure mode otherwise is a save that reports
+         success and changes nothing. #}
       <div class="col-12">
         <div class="card">
-          <div class="card-header fw-semibold">Pagination</div>
+          <div class="card-header fw-semibold">{{ t(k="adm-image-processing") }}</div>
+          <div class="card-body">
+            <div class="form-check form-switch mb-2">
+              <input class="form-check-input" type="checkbox" role="switch"
+                     id="cfg-image_processing_enabled"
+                     {% if config.image_processing_enabled != "false" %}checked{% endif %}>
+              <label class="form-check-label fw-semibold" for="cfg-image_processing_enabled">
+                {{ t(k="adm-compress-uploaded-images") }}
+              </label>
+            </div>
+            <p class="text-muted small mb-3">{{ t(k="adm-image-processing-help") }}</p>
+            <div class="row g-3">
+              <div class="col-md-6">
+                <label class="form-label small" for="cfg-image_max_long_edge">
+                  {{ t(k="adm-max-image-long-edge") }}
+                </label>
+                <div class="input-group" style="max-width:220px">
+                  <input type="number" id="cfg-image_max_long_edge" class="form-control"
+                         value="{{ config.image_max_long_edge | default(value='2048') }}"
+                         min="320" max="8192" step="16">
+                  <span class="input-group-text">px</span>
+                </div>
+                <div class="form-text">{{ t(k="adm-max-image-long-edge-help") }}</div>
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small" for="cfg-image_jpeg_quality">
+                  {{ t(k="adm-jpeg-quality") }}
+                </label>
+                <div class="input-group" style="max-width:220px">
+                  <input type="number" id="cfg-image_jpeg_quality" class="form-control"
+                         value="{{ config.image_jpeg_quality | default(value='82') }}"
+                         min="40" max="100">
+                </div>
+                <div class="form-text">{{ t(k="adm-jpeg-quality-help") }}</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-12">
+        <div class="card">
+          <div class="card-header fw-semibold">{{ t(k="adm-pagination") }}</div>
           <div class="card-body">
             <div class="row g-3">
               <div class="col-md-6">
                 <label class="form-label" for="cfg-max_posts_per_page">
-                  Max posts per page
+                  {{ t(k="adm-max-posts-per-page") }}
                 </label>
                 <div class="input-group" style="max-width:200px">
                   <input type="number" id="cfg-max_posts_per_page" class="form-control"
@@ -404,11 +813,11 @@
                          min="5" max="100">
                   <span class="input-group-text">posts</span>
                 </div>
-                <div class="form-text">Hard ceiling on the <code>per_page</code> query parameter for the post list API.</div>
+                <div class="form-text">{{ t(k="adm-hard-ceiling-on-the") }} <code>per_page</code> {{ t(k="adm-query-parameter-for-the-post-list") }}</div>
               </div>
               <div class="col-md-6">
                 <label class="form-label" for="cfg-max_threads_per_page">
-                  Max threads per page
+                  {{ t(k="adm-max-threads-per-page") }}
                 </label>
                 <div class="input-group" style="max-width:200px">
                   <input type="number" id="cfg-max_threads_per_page" class="form-control"
@@ -416,7 +825,7 @@
                          min="5" max="100">
                   <span class="input-group-text">threads</span>
                 </div>
-                <div class="form-text">Hard ceiling on the <code>per_page</code> query parameter for all thread list APIs.</div>
+                <div class="form-text">{{ t(k="adm-hard-ceiling-on-the") }} <code>per_page</code> {{ t(k="adm-query-parameter-for-all-thread-list") }}</div>
               </div>
             </div>
           </div>
@@ -428,10 +837,10 @@
     <div class="mt-3 d-flex align-items-center gap-3">
       <button class="btn btn-primary" type="button" data-admin-action="save-settings"
               data-settings-tab="content-policy">
-        <i class="fa-solid fa-floppy-disk me-1"></i>Save Content Policy
+        <i class="fa-solid fa-floppy-disk me-1"></i>{{ t(k="adm-save-content-policy") }}
       </button>
       <span id="save-spinner-content-policy" class="text-muted small d-none">
-        <i class="fa-solid fa-spinner fa-spin me-1"></i>Saving…
+        <i class="fa-solid fa-spinner fa-spin me-1"></i>{{ t(k="adm-saving") }}
       </span>
     </div>
 
@@ -445,12 +854,12 @@
 
       <div class="col-12">
         <div class="card">
-          <div class="card-header fw-semibold">Account Lockout</div>
+          <div class="card-header fw-semibold">{{ t(k="adm-account-lockout") }}</div>
           <div class="card-body">
             <div class="row g-3">
               <div class="col-md-6">
                 <label class="form-label" for="cfg-account_lockout_attempts">
-                  Failed login attempts before lockout
+                  {{ t(k="adm-failed-login-attempts-before-lockout") }}
                 </label>
                 <div class="input-group" style="max-width:200px">
                   <input type="number" id="cfg-account_lockout_attempts" class="form-control"
@@ -461,7 +870,7 @@
               </div>
               <div class="col-md-6">
                 <label class="form-label" for="cfg-account_lockout_duration_minutes">
-                  Lockout duration
+                  {{ t(k="adm-lockout-duration") }}
                 </label>
                 <div class="input-group" style="max-width:200px">
                   <input type="number" id="cfg-account_lockout_duration_minutes" class="form-control"
@@ -477,34 +886,33 @@
 
       <div class="col-12">
         <div class="card">
-          <div class="card-header fw-semibold">Rate Limiting</div>
+          <div class="card-header fw-semibold">{{ t(k="adm-rate-limiting") }}</div>
           <div class="card-body">
             <p class="text-muted small mb-3">
-              Changes take effect immediately — the in-memory config cache is updated on save.
-              Rate limiting must be enabled via the <code>RATE_LIMIT_ENABLED=true</code>
-              environment variable.
+              {{ t(k="adm-changes-take-effect-immediately-the-in") }} <code>{{ t(k="adm-rate-limit-enabled-true") }}</code>
+              {{ t(k="adm-environment-variable") }}
             </p>
             <div class="row g-3">
               <div class="col-md-6">
                 <label class="form-label" for="cfg-auth_rate_limit_per_min">
-                  Auth endpoints (login, register, password reset)
+                  {{ t(k="adm-auth-endpoints-login-register-password-reset") }}
                 </label>
                 <div class="input-group" style="max-width:220px">
                   <input type="number" id="cfg-auth_rate_limit_per_min" class="form-control"
                          value="{{ config.auth_rate_limit_per_min | default(value='10') }}"
                          min="1" max="1000">
-                  <span class="input-group-text">req / min</span>
+                  <span class="input-group-text">{{ t(k="adm-req-min") }}</span>
                 </div>
               </div>
               <div class="col-md-6">
                 <label class="form-label" for="cfg-public_write_rate_limit_per_min">
-                  Public write endpoints (create post, thread, reaction)
+                  {{ t(k="adm-public-write-endpoints-create-post-thread") }}
                 </label>
                 <div class="input-group" style="max-width:220px">
                   <input type="number" id="cfg-public_write_rate_limit_per_min" class="form-control"
                          value="{{ config.public_write_rate_limit_per_min | default(value='30') }}"
                          min="1" max="1000">
-                  <span class="input-group-text">req / min</span>
+                  <span class="input-group-text">{{ t(k="adm-req-min") }}</span>
                 </div>
               </div>
             </div>
@@ -517,10 +925,10 @@
     <div class="mt-3 d-flex align-items-center gap-3">
       <button class="btn btn-primary" type="button" data-admin-action="save-settings"
               data-settings-tab="security">
-        <i class="fa-solid fa-floppy-disk me-1"></i>Save Security Settings
+        <i class="fa-solid fa-floppy-disk me-1"></i>{{ t(k="adm-save-security-settings") }}
       </button>
       <span id="save-spinner-security" class="text-muted small d-none">
-        <i class="fa-solid fa-spinner fa-spin me-1"></i>Saving…
+        <i class="fa-solid fa-spinner fa-spin me-1"></i>{{ t(k="adm-saving") }}
       </span>
     </div>
 
@@ -532,29 +940,24 @@
   <div class="tab-pane fade" id="tab-webhooks" role="tabpanel" x-data="webhooksPanel()">
 
     <p class="text-muted mb-4" style="max-width:640px">
-      Webhooks fire an HTTP POST to your URL when forum events occur.
-      Optionally set a secret to verify the <code>X-Ferum-Signature</code> header (HMAC-SHA256).
-      A webhook is auto-disabled after 5 consecutive delivery failures.
+      {{ t(k="adm-webhooks-fire-an-http-post-to") }} <code>{{ t(k="adm-x-ferum-signature") }}</code> {{ t(k="adm-header-hmac-sha256-a-webhook-is") }}
     </p>
 
-    {# Loading #}
     <template x-if="loading">
       <div class="text-center text-muted py-5">
         <i class="fa-solid fa-spinner fa-spin fa-lg"></i>
       </div>
     </template>
 
-    {# Empty state #}
     <template x-if="!loading && webhooks.length === 0">
       <div class="card mb-4">
         <div class="card-body text-center text-muted py-5">
           <i class="fa-solid fa-plug-circle-xmark fa-2x mb-3 d-block opacity-50"></i>
-          No webhooks configured yet.
+          {{ t(k="adm-no-webhooks-configured-yet") }}
         </div>
       </div>
     </template>
 
-    {# Webhook list #}
     <template x-if="!loading && webhooks.length > 0">
       <div class="card mb-4">
         <div class="table-responsive">
@@ -562,8 +965,8 @@
             <thead class="table-active">
               <tr>
                 <th>URL</th>
-                <th>Events</th>
-                <th>Status</th>
+                <th>{{ t(k="adm-events") }}</th>
+                <th>{{ t(k="adm-status") }}</th>
                 <th class="text-end" style="width:100px"></th>
               </tr>
             </thead>
@@ -588,9 +991,9 @@
                   </td>
                   <td>
                     <span x-show="wh.is_active"
-                          class="badge bg-success-subtle text-success-emphasis">Active</span>
+                          class="badge bg-success-subtle text-success-emphasis">{{ t(k="adm-active") }}</span>
                     <span x-show="!wh.is_active"
-                          class="badge bg-warning-subtle text-warning-emphasis">Disabled</span>
+                          class="badge bg-warning-subtle text-warning-emphasis">{{ t(k="adm-disabled") }}</span>
                     <template x-if="wh.failure_count > 0">
                       <span class="badge bg-danger-subtle text-danger-emphasis ms-1"
                             :title="'Consecutive failures: ' + wh.failure_count">
@@ -603,7 +1006,7 @@
                         <span x-text="'Last fired ' + new Date(wh.last_triggered_at).toLocaleString()"></span>
                       </template>
                       <template x-if="!wh.last_triggered_at">
-                        <span>Never fired yet</span>
+                        <span>{{ t(k="adm-never-fired-yet") }}</span>
                       </template>
                     </div>
                     <div class="small mt-1" x-show="wh.testResult" x-cloak
@@ -612,11 +1015,11 @@
                   </td>
                   <td class="text-end">
                     <div class="d-flex gap-1 justify-content-end">
-                      <button class="btn btn-sm btn-outline-secondary" title="Send a test delivery"
+                      <button class="btn btn-sm btn-outline-secondary" title="{{ t(k='adm-send-a-test-delivery') }}"
                               :disabled="wh.testing" @click="testWebhook(wh)">
                         <i class="fa-solid" :class="wh.testing ? 'fa-spinner fa-spin' : 'fa-paper-plane'"></i>
                       </button>
-                      <button class="btn btn-sm btn-outline-secondary" title="Edit"
+                      <button class="btn btn-sm btn-outline-secondary" title="{{ t(k='adm-edit') }}"
                               @click="startEdit(wh)">
                         <i class="fa-solid fa-pen"></i>
                       </button>
@@ -625,7 +1028,7 @@
                               @click="toggleWebhook(wh)">
                         <i class="fa-solid" :class="wh.is_active ? 'fa-pause' : 'fa-play'"></i>
                       </button>
-                      <button class="btn btn-sm btn-outline-danger" title="Delete"
+                      <button class="btn btn-sm btn-outline-danger" title="{{ t(k='adm-delete') }}"
                               @click="deleteWebhook(wh.id)">
                         <i class="fa-solid fa-trash"></i>
                       </button>
@@ -641,7 +1044,7 @@
 
     {# Add Webhook ─────────────────────────────────────────────── #}
     <div class="card">
-      <div class="card-header fw-semibold">Add Webhook</div>
+      <div class="card-header fw-semibold">{{ t(k="adm-add-webhook") }}</div>
       <div class="card-body">
         <div class="row g-3">
           <div class="col-md-7">
@@ -653,15 +1056,15 @@
           </div>
           <div class="col-md-5">
             <label class="form-label">
-              Secret
-              <span class="text-muted fw-normal small">(optional)</span>
+              {{ t(k="adm-secret") }}
+              <span class="text-muted fw-normal small">{{ t(k="adm-optional") }}</span>
             </label>
             <input type="text" class="form-control font-monospace" x-model="form.secret"
-                   placeholder="Leave blank for unsigned" maxlength="255">
+                   placeholder="{{ t(k='adm-leave-blank-for-unsigned') }}" maxlength="255">
           </div>
           <div class="col-12">
             <label class="form-label">
-              Events <span class="text-danger">*</span>
+              {{ t(k="adm-events") }} <span class="text-danger">*</span>
             </label>
             <div class="row g-2">
               <template x-for="ev in allEvents" :key="ev">
@@ -685,10 +1088,10 @@
           <button class="btn btn-primary" type="button"
                   :disabled="!form.url || form.events.length === 0 || saving"
                   @click="addWebhook()">
-            <i class="fa-solid fa-plus me-1"></i>Add Webhook
+            <i class="fa-solid fa-plus me-1"></i>{{ t(k="adm-add-webhook") }}
           </button>
           <span x-show="saving" x-cloak class="text-muted small">
-            <i class="fa-solid fa-spinner fa-spin me-1"></i>Saving…
+            <i class="fa-solid fa-spinner fa-spin me-1"></i>{{ t(k="adm-saving") }}
           </span>
         </div>
 
@@ -704,7 +1107,7 @@
       <div class="modal-dialog">
         <div class="modal-content">
           <div class="modal-header">
-            <h5 class="modal-title">Edit Webhook</h5>
+            <h5 class="modal-title">{{ t(k="adm-edit-webhook") }}</h5>
             <button type="button" class="btn-close" @click="cancelEdit()"></button>
           </div>
           <div class="modal-body">
@@ -715,13 +1118,13 @@
               </div>
               <div class="col-md-5">
                 <label class="form-label">
-                  Secret <span class="text-muted fw-normal small">(leave blank to keep current)</span>
+                  {{ t(k="adm-secret") }} <span class="text-muted fw-normal small">{{ t(k="adm-leave-blank-to-keep-current") }}</span>
                 </label>
                 <input type="text" class="form-control font-monospace" x-model="editForm.secret"
-                       placeholder="Unchanged" maxlength="255">
+                       placeholder="{{ t(k='adm-unchanged') }}" maxlength="255">
               </div>
               <div class="col-12">
-                <label class="form-label">Events <span class="text-danger">*</span></label>
+                <label class="form-label">{{ t(k="adm-events") }} <span class="text-danger">*</span></label>
                 <div class="row g-2">
                   <template x-for="ev in allEvents" :key="ev">
                     <div class="col-md-4 col-sm-6">
@@ -739,10 +1142,10 @@
             <div x-show="editError" x-cloak class="alert alert-danger mt-3 mb-0 py-2 small" x-text="editError"></div>
           </div>
           <div class="modal-footer">
-            <button class="btn btn-secondary" @click="cancelEdit()">Cancel</button>
+            <button class="btn btn-secondary" @click="cancelEdit()">{{ t(k="adm-cancel") }}</button>
             <button class="btn btn-primary" :disabled="!editForm.url || editForm.events.length === 0 || saving"
                     @click="saveEdit()">
-              <i class="fa-solid fa-spinner fa-spin me-1" x-show="saving" x-cloak></i>Save Changes
+              <i class="fa-solid fa-spinner fa-spin me-1" x-show="saving" x-cloak></i>{{ t(k="adm-save-changes") }}
             </button>
           </div>
         </div>

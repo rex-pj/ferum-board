@@ -1,7 +1,12 @@
+//! Dashboard counts and historical series.
+//!
+//! Day buckets use `(ts AT TIME ZONE <reporting_timezone>)::date`, never bare
+//! `CURRENT_DATE` — the boundary must be named, not inherited from the session.
+
 use async_trait::async_trait;
 use sea_orm::sea_query::{
-    Alias, Asterisk, Condition, Expr, Func, JoinType, OnConflict, Order, PostgresQueryBuilder,
-    Query, SelectStatement, SimpleExpr, SubQueryStatement, UnionType, Values,
+    Alias, Asterisk, Condition, Expr, ExprTrait, Func, JoinType, OnConflict, Order,
+    PostgresQueryBuilder, Query, SelectStatement, SimpleExpr, SubQueryStatement, UnionType, Values,
 };
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, Statement};
 
@@ -31,6 +36,101 @@ fn scalar(stmt: SelectStatement) -> SimpleExpr {
     SimpleExpr::SubQuery(None, Box::new(SubQueryStatement::SelectStatement(stmt)))
 }
 
+// ─── Reporting day boundaries ────────────────────────────────────────────────
+//
+// Never bare `CURRENT_DATE` — it resolves against the session zone, so the day
+// boundary would come from whatever host ran `initdb`, and even UTC splits one
+// local day across two dates for a single-region community.
+//
+// The zone is BOUND as a parameter, so a hostile config value cannot become SQL.
+// The round trip is the standard idiom:
+//   ts AT TIME ZONE tz → timestamp; date_trunc('day', …) → local midnight;
+//   … AT TIME ZONE tz  → timestamptz (the instant that midnight happened)
+
+/// Today's date **in the reporting zone**, as a `DATE`. Use for `daily_stats.date`.
+fn today(tz: &str) -> SimpleExpr {
+    Expr::cust_with_values("(now() AT TIME ZONE $1)::date", [tz])
+}
+
+/// The instant at which the current reporting day began, as a `timestamptz`.
+///
+/// This is what a `created_at >= …` comparison needs: comparing a `timestamptz`
+/// against a bare `DATE` makes Postgres cast the date using the *session* zone,
+/// which is the dependency being removed.
+fn start_of_today(tz: &str) -> SimpleExpr {
+    // Two numbered placeholders and two copies of the same value. Reusing `$1`
+    // twice also works — sea-query resolves a numbered placeholder by index
+    // (`values[num - 1]`) and emits a fresh bind each time it appears — but
+    // spelling out `$1`/`$2` keeps the mapping obvious at the call site, and a
+    // mistake here would not fail loudly: it would silently move the day
+    // boundary.
+    Expr::cust_with_values(
+        "(date_trunc('day', now() AT TIME ZONE $1) AT TIME ZONE $2)",
+        [tz, tz],
+    )
+}
+
+/// Yesterday's date in the reporting zone, as a `DATE`.
+///
+/// Subtracting the interval from the *reporting* date rather than from
+/// `CURRENT_DATE` is what keeps the snapshot lookup aligned with the row
+/// `flush_daily_stats` actually wrote.
+fn yesterday(tz: &str) -> SimpleExpr {
+    Expr::cust_with_values(
+        "((now() AT TIME ZONE $1)::date - INTERVAL '1 day')::date",
+        [tz],
+    )
+}
+
+/// Bucket a `timestamptz` column into its reporting-zone calendar date.
+///
+/// `col` is a SQL fragment, always a literal from a call site in this file —
+/// never anything reaching the request. Only `tz` is bound, because only `tz`
+/// comes from configuration.
+fn day_bucket(col: &str, tz: &str) -> SimpleExpr {
+    Expr::cust_with_values(format!("({col} AT TIME ZONE $1)::date"), [tz])
+}
+
+/// `GROUP BY 1` — by ordinal, not style. The bucket expression holds a bind
+/// parameter and `cust_with_values` emits a fresh placeholder each time, so
+/// SELECT gets `$1` and GROUP BY `$3`. Postgres matches GROUP BY syntactically
+/// and rejects the query outright; an ordinal sidesteps the comparison.
+fn group_by_first_column() -> SimpleExpr {
+    Expr::cust("1")
+}
+
+/// Percentage of users who registered *yesterday* and have posted *today*.
+///
+/// Extracted because `dashboard_counts` and `flush_daily_stats` both need it and
+/// held byte-identical copies — which is how the live dashboard and the stored
+/// snapshot would have drifted apart the first time one was edited.
+///
+/// `COUNT(*) FILTER (WHERE EXISTS (…))` has no sea-query AST node, so the
+/// aggregate body stays raw; the FROM is still entity-typed.
+fn activation_rate(tz: &str) -> SelectStatement {
+    Query::select()
+        .expr(Expr::cust_with_values(
+            "CASE WHEN COUNT(*) = 0 THEN 0 \
+             ELSE ROUND(100.0 * COUNT(*) FILTER (\
+                 WHERE EXISTS (\
+                     SELECT 1 FROM posts p \
+                     WHERE p.author_id = u.id \
+                       AND p.created_at >= (date_trunc('day', now() AT TIME ZONE $1) \
+                                            AT TIME ZONE $2) \
+                       AND p.is_deleted = false\
+                 )\
+             ) / COUNT(*))::BIGINT END",
+            [tz, tz],
+        ))
+        .from_as(users::Entity, Alias::new("u"))
+        .and_where(Expr::cust_with_values(
+            "u.created_at >= (date_trunc('day', now() AT TIME ZONE $1) AT TIME ZONE $2) \
+             - INTERVAL '1 day'",
+            [tz, tz],
+        ))
+        .to_owned()
+}
+
 /// `COUNT(*)` over an entity table with an optional extra predicate, as a scalar
 /// subquery — the shared shape behind most dashboard/flush metrics.
 fn count_today(
@@ -46,7 +146,7 @@ fn count_today(
 
 #[async_trait]
 impl StatsRepository for PgStatsRepository {
-    async fn dashboard_counts(&self) -> Result<DashboardCounts, AppError> {
+    async fn dashboard_counts(&self, tz: &str) -> Result<DashboardCounts, AppError> {
         #[derive(FromQueryResult)]
         struct Row {
             users_total: i64,
@@ -89,26 +189,26 @@ impl StatsRepository for PgStatsRepository {
 
         let new_users_today = count_today(
             users::Entity,
-            Expr::col(users::Column::CreatedAt).gte(Expr::current_date()),
+            Expr::col(users::Column::CreatedAt).gte(start_of_today(tz)),
         );
 
         let new_threads_today = Query::select()
             .expr(Func::count(Expr::col(Asterisk)))
             .from(threads::Entity)
-            .and_where(Expr::col(threads::Column::CreatedAt).gte(Expr::current_date()))
+            .and_where(Expr::col(threads::Column::CreatedAt).gte(start_of_today(tz)))
             .and_where(Expr::col(threads::Column::Status).ne(Expr::cust("'deleted'::thread_status")))
             .to_owned();
 
         let new_posts_today = Query::select()
             .expr(Func::count(Expr::col(Asterisk)))
             .from(posts::Entity)
-            .and_where(Expr::col(posts::Column::CreatedAt).gte(Expr::current_date()))
+            .and_where(Expr::col(posts::Column::CreatedAt).gte(start_of_today(tz)))
             .and_where(Expr::col(posts::Column::IsDeleted).eq(false))
             .to_owned();
 
         let new_reactions_today = count_today(
             reactions::Entity,
-            Expr::col(reactions::Column::CreatedAt).gte(Expr::current_date()),
+            Expr::col(reactions::Column::CreatedAt).gte(start_of_today(tz)),
         );
 
         // Compute new_views_today live — same formula as flush_daily_stats — so the
@@ -120,8 +220,10 @@ impl StatsRepository for PgStatsRepository {
         let view_total_live = || {
             Query::select()
                 .expr(Func::coalesce([
-                    Func::sum(Expr::col(threads::Column::ViewCount)).into(),
-                    Expr::val(0i64).into(),
+                    // sea-query 1.0 unified `SimpleExpr` into `Expr`; a bare
+                    // `.into()` no longer resolves to a unique target type.
+                    Expr::from(Func::sum(Expr::col(threads::Column::ViewCount))),
+                    Expr::val(0i64),
                 ]))
                 .from(threads::Entity)
                 .and_where(
@@ -134,16 +236,13 @@ impl StatsRepository for PgStatsRepository {
             .expr(Expr::col(daily_stats::Column::Value))
             .from(daily_stats::Entity)
             .and_where(Expr::col(daily_stats::Column::Metric).eq("view_count_snapshot"))
-            .and_where(
-                Expr::col(daily_stats::Column::Date)
-                    .eq(Expr::cust("CURRENT_DATE - INTERVAL '1 day'")),
-            )
+            .and_where(Expr::col(daily_stats::Column::Date).eq(yesterday(tz)))
             .and_where(Expr::col(daily_stats::Column::CategoryId).is_null())
             .to_owned();
 
         let new_views_today: SimpleExpr = Func::cust(Alias::new("GREATEST"))
             .args([
-                Expr::val(0i64).into(),
+                Expr::val(0i64),
                 Expr::expr(scalar(view_total_live())).sub(Func::coalesce([
                     scalar(view_yesterday_snapshot),
                     scalar(view_total_live()), // no snapshot → delta = 0
@@ -151,38 +250,29 @@ impl StatsRepository for PgStatsRepository {
             ])
             .into();
 
+        // DAU and MAU deliberately use two different clocks, and it is worth
+        // saying so because they sit next to each other and used to look like an
+        // inconsistency:
+        //   DAU — "active during today", a CALENDAR DAY in the reporting zone.
+        //   MAU — "active in the last 30 days", a ROLLING WINDOW, which is a
+        //         duration and has no day boundary to get wrong.
         let dau = count_today(
             users::Entity,
-            Expr::col(users::Column::LastSeenAt).gte(Expr::current_date()),
+            Expr::col(users::Column::LastSeenAt).gte(start_of_today(tz)),
         );
 
         let mau = count_today(
             users::Entity,
-            Expr::col(users::Column::LastSeenAt).gte(Expr::cust("NOW() - INTERVAL '30 days'")),
+            Expr::col(users::Column::LastSeenAt).gte(Expr::cust("now() - INTERVAL '30 days'")),
         );
 
-        // COUNT(*) FILTER (WHERE EXISTS (...)) — no sea-query AST node; the FROM is
-        // entity-typed, the aggregate-filter body stays raw (column names inside
-        // are not table/column identifiers sea-query can bind).
-        let activation_rate_pct = Query::select()
-            .expr(Expr::cust(
-                "CASE WHEN COUNT(*) = 0 THEN 0 \
-                 ELSE ROUND(100.0 * COUNT(*) FILTER (\
-                     WHERE EXISTS (\
-                         SELECT 1 FROM posts p \
-                         WHERE p.author_id = u.id \
-                           AND p.created_at >= CURRENT_DATE \
-                           AND p.is_deleted = false\
-                     )\
-                 ) / COUNT(*))::BIGINT END",
-            ))
-            .from_as(users::Entity, Alias::new("u"))
-            .and_where(Expr::cust("u.created_at >= CURRENT_DATE - INTERVAL '1 day'"))
-            .to_owned();
+        let activation_rate_pct = activation_rate(tz);
 
         let oldest_pending_report_hours = Query::select()
+            // A rolling age, not a day boundary — `now()` is the right clock and
+            // needs no zone.
             .expr(Expr::cust(
-                "(EXTRACT(EPOCH FROM (NOW() - MIN(created_at))) / 3600.0)::FLOAT8",
+                "(EXTRACT(EPOCH FROM (now() - MIN(created_at))) / 3600.0)::FLOAT8",
             ))
             .from(reports::Entity)
             .and_where(Expr::col(reports::Column::Status).eq(Expr::cust("'pending'::report_status")))
@@ -233,7 +323,7 @@ impl StatsRepository for PgStatsRepository {
         })
     }
 
-    async fn flush_daily_stats(&self) -> Result<(), AppError> {
+    async fn flush_daily_stats(&self, tz: &str) -> Result<(), AppError> {
         // ── Bootstrap yesterday's snapshot on first run ─────────────────────
         // When no view_count_snapshot exists for yesterday (fresh install or the
         // server missed a day), seed it with the current cumulative total so the
@@ -242,8 +332,10 @@ impl StatsRepository for PgStatsRepository {
         {
             let view_now = Query::select()
                 .expr(Func::coalesce([
-                    Func::sum(Expr::col(threads::Column::ViewCount)).into(),
-                    Expr::val(0i64).into(),
+                    // sea-query 1.0 unified `SimpleExpr` into `Expr`; a bare
+                    // `.into()` no longer resolves to a unique target type.
+                    Expr::from(Func::sum(Expr::col(threads::Column::ViewCount))),
+                    Expr::val(0i64),
                 ]))
                 .from(threads::Entity)
                 .and_where(
@@ -253,7 +345,7 @@ impl StatsRepository for PgStatsRepository {
                 .to_owned();
 
             let seed_row = Query::select()
-                .expr(Expr::cust("CURRENT_DATE - INTERVAL '1 day'"))
+                .expr(yesterday(tz))
                 .expr(Expr::val("view_count_snapshot"))
                 .expr(scalar(view_now))
                 .to_owned();
@@ -266,7 +358,8 @@ impl StatsRepository for PgStatsRepository {
                     daily_stats::Column::Metric,
                     daily_stats::Column::Value,
                 ]);
-            seed_ins.select_from(seed_row).expect("3 columns");
+            seed_ins.select_from(seed_row)
+                .map_err(|e| AppError::internal(format!("daily_stats INSERT ... SELECT column mismatch: {e}")))?;
             seed_ins.on_conflict(
                 OnConflict::columns([daily_stats::Column::Date, daily_stats::Column::Metric])
                     .target_and_where(Expr::col(daily_stats::Column::CategoryId).is_null())
@@ -275,7 +368,7 @@ impl StatsRepository for PgStatsRepository {
             );
             let (sql, values) = seed_ins.build(PostgresQueryBuilder);
             self.db
-                .execute(Statement::from_sql_and_values(DbBackend::Postgres, sql, values))
+                .execute_raw(Statement::from_sql_and_values(DbBackend::Postgres, sql, values))
                 .await?;
         }
 
@@ -284,8 +377,10 @@ impl StatsRepository for PgStatsRepository {
         let view_total = || {
             Query::select()
                 .expr(Func::coalesce([
-                    Func::sum(Expr::col(threads::Column::ViewCount)).into(),
-                    Expr::val(0i64).into(),
+                    // sea-query 1.0 unified `SimpleExpr` into `Expr`; a bare
+                    // `.into()` no longer resolves to a unique target type.
+                    Expr::from(Func::sum(Expr::col(threads::Column::ViewCount))),
+                    Expr::val(0i64),
                 ]))
                 .from(threads::Entity)
                 .and_where(
@@ -298,25 +393,23 @@ impl StatsRepository for PgStatsRepository {
             .expr(Expr::col(daily_stats::Column::Value))
             .from(daily_stats::Entity)
             .and_where(Expr::col(daily_stats::Column::Metric).eq("view_count_snapshot"))
-            .and_where(
-                Expr::col(daily_stats::Column::Date).eq(Expr::cust("CURRENT_DATE - INTERVAL '1 day'")),
-            )
+            .and_where(Expr::col(daily_stats::Column::Date).eq(yesterday(tz)))
             .and_where(Expr::col(daily_stats::Column::CategoryId).is_null())
             .to_owned();
 
         let dau = scalar(count_today(
             users::Entity,
-            Expr::col(users::Column::LastSeenAt).gte(Expr::current_date()),
+            Expr::col(users::Column::LastSeenAt).gte(start_of_today(tz)),
         ));
         let new_users = scalar(count_today(
             users::Entity,
-            Expr::col(users::Column::CreatedAt).gte(Expr::current_date()),
+            Expr::col(users::Column::CreatedAt).gte(start_of_today(tz)),
         ));
         let new_threads = scalar(
             Query::select()
                 .expr(Func::count(Expr::col(Asterisk)))
                 .from(threads::Entity)
-                .and_where(Expr::col(threads::Column::CreatedAt).gte(Expr::current_date()))
+                .and_where(Expr::col(threads::Column::CreatedAt).gte(start_of_today(tz)))
                 .and_where(
                     Expr::col(threads::Column::Status).ne(Expr::cust("'deleted'::thread_status")),
                 )
@@ -326,13 +419,13 @@ impl StatsRepository for PgStatsRepository {
             Query::select()
                 .expr(Func::count(Expr::col(Asterisk)))
                 .from(posts::Entity)
-                .and_where(Expr::col(posts::Column::CreatedAt).gte(Expr::current_date()))
+                .and_where(Expr::col(posts::Column::CreatedAt).gte(start_of_today(tz)))
                 .and_where(Expr::col(posts::Column::IsDeleted).eq(false))
                 .to_owned(),
         );
         let new_reactions = scalar(count_today(
             reactions::Entity,
-            Expr::col(reactions::Column::CreatedAt).gte(Expr::current_date()),
+            Expr::col(reactions::Column::CreatedAt).gte(start_of_today(tz)),
         ));
         let snapshot = scalar(view_total());
         // GREATEST(0, view_total - view_yesterday); when no yesterday snapshot exists
@@ -342,32 +435,16 @@ impl StatsRepository for PgStatsRepository {
             Func::coalesce([scalar(view_yesterday), scalar(view_total())]);
         let new_views: SimpleExpr = Func::cust(Alias::new("GREATEST"))
             .args([
-                Expr::val(0i64).into(),
+                Expr::val(0i64),
                 Expr::expr(scalar(view_total())).sub(view_yesterday_expr),
             ])
             .into();
-        let activation = scalar(
-            Query::select()
-                .expr(Expr::cust(
-                    "CASE WHEN COUNT(*) = 0 THEN 0 \
-                     ELSE ROUND(100.0 * COUNT(*) FILTER (\
-                         WHERE EXISTS (\
-                             SELECT 1 FROM posts p \
-                             WHERE p.author_id = u.id \
-                               AND p.created_at >= CURRENT_DATE \
-                               AND p.is_deleted = false\
-                         )\
-                     ) / COUNT(*))::BIGINT END",
-                ))
-                .from_as(users::Entity, Alias::new("u"))
-                .and_where(Expr::cust("u.created_at >= CURRENT_DATE - INTERVAL '1 day'"))
-                .to_owned(),
-        );
+        let activation = scalar(activation_rate(tz));
 
-        // One UNION ALL arm per metric: SELECT CURRENT_DATE, '<metric>', <value>.
+        // One UNION ALL arm per metric: SELECT <today in tz>, '<metric>', <value>.
         let arm = |metric: &str, value: SimpleExpr| {
             Query::select()
-                .expr(Expr::current_date())
+                .expr(today(tz))
                 .expr(Expr::val(metric))
                 .expr(value)
                 .to_owned()
@@ -388,7 +465,8 @@ impl StatsRepository for PgStatsRepository {
             daily_stats::Column::Metric,
             daily_stats::Column::Value,
         ]);
-        ins.select_from(rows).expect("3 columns selected");
+        ins.select_from(rows)
+            .map_err(|e| AppError::internal(format!("daily_stats INSERT ... SELECT column mismatch: {e}")))?;
         ins.on_conflict(
             OnConflict::columns([daily_stats::Column::Date, daily_stats::Column::Metric])
                 .target_and_where(Expr::col(daily_stats::Column::CategoryId).is_null())
@@ -398,7 +476,7 @@ impl StatsRepository for PgStatsRepository {
         let (sql, values) = ins.build(PostgresQueryBuilder);
 
         self.db
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
                 sql,
                 values,
@@ -408,86 +486,85 @@ impl StatsRepository for PgStatsRepository {
         Ok(())
     }
 
-    async fn backfill_history(&self) -> Result<(), AppError> {
-        // INSERT created_at::date, '<metric>', COUNT(*) … ON CONFLICT DO NOTHING.
-        let build = |day_select: SelectStatement| -> (String, Values) {
+    async fn backfill_history(&self, tz: &str) -> Result<(), AppError> {
+        // `day_bucket` names the zone; never `CAST(created_at AS date)`, which
+        // casts a timestamptz through the SESSION zone and lets a backfill
+        // disagree with the dashboard it was meant to reconstruct.
+        //
+        // ON CONFLICT DO NOTHING means this only FILLS GAPS — re-running after a
+        // zone change leaves the old rows as they were.
+        let build = |day_select: SelectStatement| -> Result<(String, Values), AppError> {
             let mut ins = Query::insert();
             ins.into_table(daily_stats::Entity).columns([
                 daily_stats::Column::Date,
                 daily_stats::Column::Metric,
                 daily_stats::Column::Value,
             ]);
-            ins.select_from(day_select).expect("3 columns selected");
+            ins.select_from(day_select)
+                .map_err(|e| AppError::internal(format!("daily_stats INSERT ... SELECT column mismatch: {e}")))?;
             ins.on_conflict(
                 OnConflict::columns([daily_stats::Column::Date, daily_stats::Column::Metric])
                     .target_and_where(Expr::col(daily_stats::Column::CategoryId).is_null())
                     .do_nothing()
                     .to_owned(),
             );
-            ins.build(PostgresQueryBuilder)
+            Ok(ins.build(PostgresQueryBuilder))
         };
 
-        // CAST("created_at" AS date) — reused in SELECT, WHERE and GROUP BY.
-        let users_stmt = {
-            let day = Expr::col(users::Column::CreatedAt).cast_as(Alias::new("date"));
-            build(
-                Query::select()
-                    .expr(day.clone())
-                    .expr(Expr::val("new_users"))
-                    .expr(Func::count(Expr::col(Asterisk)))
-                    .from(users::Entity)
-                    .and_where(Expr::expr(day.clone()).lt(Expr::current_date()))
-                    .add_group_by([day])
-                    .to_owned(),
-            )
-        };
-        let threads_stmt = {
-            let day = Expr::col(threads::Column::CreatedAt).cast_as(Alias::new("date"));
-            build(
-                Query::select()
-                    .expr(day.clone())
-                    .expr(Expr::val("new_threads"))
-                    .expr(Func::count(Expr::col(Asterisk)))
-                    .from(threads::Entity)
-                    .and_where(Expr::expr(day.clone()).lt(Expr::current_date()))
-                    .and_where(
-                        Expr::col(threads::Column::Status).ne(Expr::cust("'deleted'::thread_status")),
-                    )
-                    .add_group_by([day])
-                    .to_owned(),
-            )
-        };
-        let posts_stmt = {
-            let day = Expr::col(posts::Column::CreatedAt).cast_as(Alias::new("date"));
-            build(
-                Query::select()
-                    .expr(day.clone())
-                    .expr(Expr::val("new_posts"))
-                    .expr(Func::count(Expr::col(Asterisk)))
-                    .from(posts::Entity)
-                    .and_where(Expr::expr(day.clone()).lt(Expr::current_date()))
-                    .and_where(Expr::col(posts::Column::IsDeleted).eq(false))
-                    .add_group_by([day])
-                    .to_owned(),
-            )
-        };
-        let reactions_stmt = {
-            let day = Expr::col(reactions::Column::CreatedAt).cast_as(Alias::new("date"));
-            build(
-                Query::select()
-                    .expr(day.clone())
-                    .expr(Expr::val("new_reactions"))
-                    .expr(Func::count(Expr::col(Asterisk)))
-                    .from(reactions::Entity)
-                    .and_where(Expr::expr(day.clone()).lt(Expr::current_date()))
-                    .add_group_by([day])
-                    .to_owned(),
-            )
-        };
+        // The bucket expression is reused in SELECT, WHERE and GROUP BY, and
+        // must be spelled identically in all three or Postgres rejects the
+        // grouping. Only today is excluded — it is still accumulating, and
+        // `flush_daily_stats` owns it.
+        let day = day_bucket("created_at", tz);
+
+        let users_stmt = build(
+            Query::select()
+                .expr(day.clone())
+                .expr(Expr::val("new_users"))
+                .expr(Func::count(Expr::col(Asterisk)))
+                .from(users::Entity)
+                .and_where(Expr::expr(day.clone()).lt(today(tz)))
+                .add_group_by([group_by_first_column()])
+                .to_owned(),
+        )?;
+        let threads_stmt = build(
+            Query::select()
+                .expr(day.clone())
+                .expr(Expr::val("new_threads"))
+                .expr(Func::count(Expr::col(Asterisk)))
+                .from(threads::Entity)
+                .and_where(Expr::expr(day.clone()).lt(today(tz)))
+                .and_where(
+                    Expr::col(threads::Column::Status).ne(Expr::cust("'deleted'::thread_status")),
+                )
+                .add_group_by([group_by_first_column()])
+                .to_owned(),
+        )?;
+        let posts_stmt = build(
+            Query::select()
+                .expr(day.clone())
+                .expr(Expr::val("new_posts"))
+                .expr(Func::count(Expr::col(Asterisk)))
+                .from(posts::Entity)
+                .and_where(Expr::expr(day.clone()).lt(today(tz)))
+                .and_where(Expr::col(posts::Column::IsDeleted).eq(false))
+                .add_group_by([group_by_first_column()])
+                .to_owned(),
+        )?;
+        let reactions_stmt = build(
+            Query::select()
+                .expr(day.clone())
+                .expr(Expr::val("new_reactions"))
+                .expr(Func::count(Expr::col(Asterisk)))
+                .from(reactions::Entity)
+                .and_where(Expr::expr(day.clone()).lt(today(tz)))
+                .add_group_by([group_by_first_column()])
+                .to_owned(),
+        )?;
 
         for (sql, values) in [users_stmt, threads_stmt, posts_stmt, reactions_stmt] {
             self.db
-                .execute(Statement::from_sql_and_values(
+                .execute_raw(Statement::from_sql_and_values(
                     DbBackend::Postgres,
                     sql,
                     values,
@@ -502,6 +579,7 @@ impl StatsRepository for PgStatsRepository {
         &self,
         metric: &str,
         days: i32,
+        tz: &str,
     ) -> Result<Vec<StatHistoryPoint>, AppError> {
         #[derive(FromQueryResult)]
         struct Row {
@@ -516,18 +594,23 @@ impl StatsRepository for PgStatsRepository {
             .expr_as(Expr::cust("d::date"), Alias::new("date"))
             .expr_as(
                 Func::coalesce([
-                    Expr::col((s.clone(), daily_stats::Column::Value)).into(),
-                    Expr::val(0i64).into(),
+                    Expr::col((s.clone(), daily_stats::Column::Value)),
+                    Expr::val(0i64),
                 ]),
                 Alias::new("value"),
             )
+            // The axis is generated from today *in the reporting zone*, so the
+            // series lines up with the dates `flush_daily_stats` writes. Built
+            // from a plain `timestamp` (no zone) on purpose: this is a sequence
+            // of calendar labels to join on, not a sequence of instants, so a
+            // DST transition inside the range must not shift the steps.
             .from_function(
                 Func::cust(Alias::new("generate_series")).args([
                     Expr::cust_with_values(
-                        "(CURRENT_DATE - ($1::int * INTERVAL '1 day'))::timestamp",
-                        [days],
+                        "((now() AT TIME ZONE $1)::date - ($2::int * INTERVAL '1 day'))::timestamp",
+                        [sea_orm::Value::from(tz), sea_orm::Value::from(days)],
                     ),
-                    Expr::cust("CURRENT_DATE::timestamp"),
+                    Expr::cust_with_values("(now() AT TIME ZONE $1)::date::timestamp", [tz]),
                     Expr::cust("INTERVAL '1 day'"),
                 ]),
                 d.clone(),
@@ -541,7 +624,7 @@ impl StatsRepository for PgStatsRepository {
                     .add(Expr::col((s.clone(), daily_stats::Column::Metric)).eq(metric))
                     .add(Expr::col((s.clone(), daily_stats::Column::CategoryId)).is_null()),
             )
-            .order_by_expr(Expr::col(d).into(), Order::Asc)
+            .order_by_expr(Expr::col(d), Order::Asc)
             .to_owned();
 
         let (sql, values) = query.build(PostgresQueryBuilder);

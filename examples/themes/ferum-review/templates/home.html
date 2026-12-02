@@ -1,0 +1,323 @@
+{% extends "ferum-review/templates/base.html" %}
+{% import "default/templates/macros.html" as m %}
+
+{#
+  Ferum Review — home.html. A copy of default/templates/home.html with two
+  changes: the masthead moved to the `home-hero` plugin, and the counter band is
+  withheld until the catalogue is large enough not to advertise emptiness.
+
+  KEEP IN SYNC with default/templates/home.html — shared strings must reuse its
+  exact i18n keys, never re-typed duplicates.
+
+  SOURCE OF TRUTH. Packaged into ferum-review-*.zip; editing the installed copy
+  under frontend/themes/ is overwritten by the next reinstall.
+#}
+
+{% block title %}{{ site.name }} — {{ site.tagline }}{% endblock %}
+
+{% block content %}
+{# Below this many products the counters undersell rather than reassure. Kept a
+   template-local constant: it is a presentation judgement owned by the theme,
+   not application configuration.
+
+   Must stay INSIDE this block. With `{% extends %}` Tera renders the parent and
+   substitutes the child's blocks — top-level statements in the child are never
+   executed, so a `set` above `{% block content %}` silently never runs and the
+   variable is missing when the block below tries to read it. #}
+{% set stats_min_products = 50 %}
+
+{# Plugin slot: home_feed_top — homepage-only widgets (e.g. shared chat room) #}
+{% if plugin_slots.home_feed_top %}
+  {% for slot in plugin_slots.home_feed_top %}{{ slot.html | safe }}{% endfor %}
+{% endif %}
+
+{# ── Masthead ─────────────────────────────────────────────────────────────────
+   Now the `home-hero` plugin, injected via plugin_slots.home_feed_top above. It
+   moved because its headline borrowed `site.tagline`, which is also this page's
+   meta description, and because a theme-local masthead was lost on theme switch.
+   Nothing renders when the plugin is absent — deliberate. #}
+{# `total_products` too: on an empty catalogue every tile leads to "no products". #}
+{% if not active_tag and total_products %}
+
+{# ── Browse by type ───────────────────────────────────────────────────────────
+   Only these three: `product_type` is the sole facet `/catalog?type=` accepts,
+   so finer buckets ("flooring") would link to filters the backend cannot honour.
+   Labels reuse the shared ui-product-type-* keys, never theme-local copies. #}
+<nav class="fr-typenav" aria-label="{{ t(k='ui-browse-by-type') }}">
+  <a class="fr-typenav-tile" href="/catalog?type=furniture">
+    <span class="fr-typenav-icon"><i class="fa-solid fa-couch" aria-hidden="true"></i></span>
+    <span class="fr-typenav-label">{{ t(k="ui-product-type-furniture") }}</span>
+    <i class="fa-solid fa-arrow-right fr-typenav-go" aria-hidden="true"></i>
+  </a>
+  <a class="fr-typenav-tile" href="/catalog?type=material">
+    <span class="fr-typenav-icon"><i class="fa-solid fa-swatchbook" aria-hidden="true"></i></span>
+    <span class="fr-typenav-label">{{ t(k="ui-product-type-material") }}</span>
+    <i class="fa-solid fa-arrow-right fr-typenav-go" aria-hidden="true"></i>
+  </a>
+  <a class="fr-typenav-tile" href="/catalog?type=room">
+    <span class="fr-typenav-icon"><i class="fa-solid fa-vector-square" aria-hidden="true"></i></span>
+    <span class="fr-typenav-label">{{ t(k="ui-product-type-room") }}</span>
+    <i class="fa-solid fa-arrow-right fr-typenav-go" aria-hidden="true"></i>
+  </a>
+</nav>
+{% endif %}
+
+{# ── Market data band — aggregate signals for the review platform ── #}
+{% if total_products and total_products >= stats_min_products %}
+<div class="fr-panel mb-3">
+  <div class="fr-panel-body fr-stat-band py-3">
+    <a href="/catalog" class="fr-stat-band-item text-decoration-none text-body">
+      <div class="h4 fw-bold mb-0">{{ total_products | thousands }}</div>
+      <div class="text-muted small"><i class="fa-solid fa-couch fa-xs me-1" aria-hidden="true"></i>{{ t(k="ui-products") }}</div>
+    </a>
+    <div class="fr-stat-band-item">
+      <div class="h4 fw-bold mb-0">{{ total_reviews | thousands }}</div>
+      <div class="text-muted small"><i class="fa-solid fa-star fa-xs me-1" aria-hidden="true"></i>{{ t(k="ui-reviews") }}</div>
+    </div>
+    {% if avg_rating %}
+    <div class="fr-stat-band-item">
+      <div class="h4 fw-bold mb-0 text-warning">{{ avg_rating | round(precision=1) }}<i class="fa-solid fa-star fa-sm ms-1" aria-hidden="true"></i></div>
+      <div class="text-muted small">{{ t(k="ui-average-rating") }}</div>
+    </div>
+    {% endif %}
+  </div>
+</div>
+{% endif %}
+
+{# ── Product shelf — grid on desktop, snap-scroll rail on mobile ──────────────
+   `shelf_mode` is set by the handler and decides which claim the heading makes:
+   "top_rated" once enough products carry enough reviews to rank meaningfully,
+   otherwise "newest". The shelf itself is never withheld — hiding the catalogue
+   until reviews accumulate would leave the homepage of a product-review site
+   with no products on it. #}
+{% if top_rated %}
+{# Show more / show less: the shelf clips to one row and expands, but never
+   hides — it is not a collapse. The control sits at the FOOT, on the seam where
+   the grid is cut, because a chevron in a section header already means "collapse"
+   on /forum.
+
+   KEEP IN SYNC with default/templates/home.html — this block is a copy of it. #}
+<div class="fr-feed mb-3" x-data="productShelf()">
+  <div class="fr-cat-header" style="cursor:default;pointer-events:none">
+    {% if shelf_mode == "top_rated" %}
+      <span class="fw-semibold"><i class="fa-solid fa-star text-warning me-1" aria-hidden="true"></i>{{ t(k="ui-top-rated-products") }}</span>
+      <a href="/catalog?sort=top_rated" class="btn btn-xs btn-outline-secondary" style="pointer-events:auto">{{ t(k="ui-view-all") }}</a>
+    {% else %}
+      <span class="fw-semibold"><i class="fa-solid fa-couch me-1" aria-hidden="true"></i>{{ t(k="ui-newest-products") }}</span>
+      <a href="/catalog" class="btn btn-xs btn-outline-secondary" style="pointer-events:auto">{{ t(k="ui-view-all") }}</a>
+    {% endif %}
+  </div>
+  <div class="fr-shelf p-2" id="fr-product-shelf">
+    {% for p in top_rated %}
+    <a href="/catalog/{{ p.slug }}" class="fr-shelf-card card text-decoration-none shadow-sm">
+      <div class="ratio ratio-4x3 bg-body-tertiary rounded-top overflow-hidden">
+        {% if p.primary_image_key %}
+          <img src="{{ file_url(key=p.primary_image_key) }}" alt="{{ p.name }}" style="object-fit:cover;width:100%;height:100%">
+        {% else %}
+          <div class="d-flex align-items-center justify-content-center h-100 text-muted">
+            <i class="fa-solid fa-couch fa-2x opacity-25" aria-hidden="true"></i>
+          </div>
+        {% endif %}
+      </div>
+      <div class="card-body p-2">
+        <div class="fw-semibold text-body small fr-shelf-card-name">{{ p.name }}</div>
+        {# The review count is spelled out, not parenthesised: on a review card the
+           sample size is what makes the score mean anything, so it reads as a fact
+           ("12 reviews") rather than as a footnote to the star.
+
+           Guarded on review_count because in "newest" mode the shelf carries
+           unreviewed products, whose avg_overall is null — piping null through
+           `round` raises a Tera error and takes the whole page down. #}
+        <div style="font-size:.72rem">
+          {% if p.review_count > 0 %}
+            <span class="text-warning"><i class="fa-solid fa-star" aria-hidden="true"></i></span>
+            <span class="fw-semibold text-body">{{ p.avg_overall | round(precision=1) }}/5</span>
+            <span class="text-muted">· {{ p.review_count }} {{ t(k="ui-reviews-label", count=p.review_count) }}</span>
+          {% else %}
+            <span class="text-muted">{{ t(k="ui-no-reviews-yet") }}</span>
+          {% endif %}
+        </div>
+      </div>
+    </a>
+    {% endfor %}
+  </div>
+
+  {# hiddenCount is `cards - columns`, so it stays truthy while expanded too —
+     the control must survive being opened, which the earlier `|| open` was
+     papering over. x-cloak: before Alpine runs the count is unknown, so the
+     control would flash on even for a catalogue with nothing to reveal. #}
+  <div class="fr-shelf-more" x-show="hiddenCount > 0" x-cloak>
+    <button type="button" class="fr-shelf-more-btn"
+            @click="toggle()" :aria-expanded="open.toString()"
+            aria-controls="fr-product-shelf">
+      <i class="fa-solid fa-chevron-down fr-shelf-more-icon"
+         :class="open ? 'fr-shelf-more-icon--up' : ''" aria-hidden="true"></i>
+      <span x-show="!open" x-text="moreLabel()"></span>
+      <span x-show="open" style="display:none">{{ t(k="ui-show-less") }}</span>
+    </button>
+  </div>
+</div>
+{% endif %}
+
+<div class="fr-feed mb-3">
+
+  {# ── Feed header: title + sort tabs ── #}
+  <div class="fr-cat-header" style="cursor:default;pointer-events:none">
+    {% if active_tag %}
+      <div class="d-flex align-items-center gap-2 flex-grow-1 min-w-0">
+        <i class="fa-solid fa-tag fa-xs text-muted" aria-hidden="true"></i>
+        <span class="fw-semibold text-truncate">#{{ active_tag }}</span>
+        <a href="/" class="btn btn-xs btn-outline-secondary ms-2" style="pointer-events:auto">
+          <i class="fa-solid fa-xmark me-1"></i>{{ t(k="ui-clear-filter") }}
+        </a>
+      </div>
+    {% else %}
+      <span class="fw-semibold">{{ t(k="ui-discussions") }}</span>
+      {% if watched_count and watched_count > 0 %}
+        <a href="/account#preferences" class="badge bg-primary-subtle text-primary-emphasis text-decoration-none ms-2"
+           style="pointer-events:auto" title="{{ t(k='ui-manage-watched-categories') }}">
+          <i class="fa-solid fa-eye fa-xs me-1"></i>{{ t(k="ui-personalised-from-categories", count=watched_count) }}
+        </a>
+      {% endif %}
+    {% endif %}
+    {% if current_user %}
+      <a href="/new-thread" class="btn btn-primary btn-sm" style="pointer-events:auto">
+        <i class="fa-solid fa-plus me-1"></i>{{ t(k="ui-new-post") }}
+      </a>
+    {% endif %}
+  </div>
+
+  {# Sort + filter controls — hidden when filtering by tag (a tag view is
+     already a narrowing, and the sort tabs would silently drop it).
+     Rendered from the shared macro rather than a local copy: this theme's own
+     copy had already drifted from the default theme's, and the href rules now
+     live in Rust where they are unit-tested. #}
+  {% if not active_tag %}
+    {{ m::feed_controls(controls=feed_controls) }}
+  {% endif %}
+
+  {# Thread list or empty state #}
+  {% if threads %}
+    {% for thread in threads %}
+      {% include "default/templates/partials/thread_card.html" %}
+    {% endfor %}
+  {% else %}
+    <div class="text-center py-5 px-3">
+      <i class="fa-regular fa-comment-dots fa-3x mb-3 d-block text-muted opacity-50" aria-hidden="true"></i>
+      {% if active_tag %}
+        <p class="text-secondary mb-3">{{ t(k="ui-no-posts-found-for-the-tag") }} <strong>#{{ active_tag }}</strong>.</p>
+        <a href="/" class="btn btn-outline-secondary btn-sm">{{ t(k="ui-view-all-discussions") }}</a>
+      {% elif active_filter == "unanswered" %}
+        <p class="text-secondary mb-0">{{ t(k="ui-nothing-left-unanswered-nice-work") }}</p>
+      {% elif active_filter == "solved" %}
+        <p class="text-secondary mb-0">{{ t(k="ui-no-posts-have-been-marked-solved") }}</p>
+      {% else %}
+        <p class="text-secondary mb-3">{{ t(k="ui-no-discussions-yet-be-the-first") }}</p>
+        {% if current_user %}
+          <a href="/new-thread" class="btn btn-primary btn-sm">{{ t(k="ui-create-a-post") }}</a>
+        {% else %}
+          <a href="/register" class="btn btn-primary btn-sm me-2">{{ t(k="ui-join-the-community") }}</a>
+          <a href="/login" class="btn btn-outline-secondary btn-sm">{{ t(k="ui-log-in") }}</a>
+        {% endif %}
+      {% endif %}
+    </div>
+  {% endif %}
+</div>
+
+{% include "default/templates/partials/pagination.html" %}
+{% endblock %}
+
+{% block right_sidebar_wrap %}
+<aside class="fr-right-col">
+
+  {# Community panel #}
+  {% if not current_user %}
+  <div class="fr-panel">
+    <div class="fr-panel-header">{{ t(k="ui-join-in") }}</div>
+    <div class="fr-panel-body">
+      <p class="small text-secondary mb-3">
+        {% if site.tagline %}{{ site.tagline }}{% else %}{{ t(k="ui-join-the-conversation-and-share") }}{% endif %}
+      </p>
+      <div class="d-grid gap-2">
+        <a href="/register" class="btn btn-primary btn-sm">
+          <i class="fa-solid fa-user-plus me-1"></i>{{ t(k="ui-create-account") }}
+        </a>
+        <a href="/login" class="btn btn-outline-secondary btn-sm">{{ t(k="ui-log-in") }}</a>
+      </div>
+    </div>
+  </div>
+  {% endif %}
+
+  {# Community stats #}
+  <div class="fr-panel">
+    <div class="fr-panel-header">{{ t(k="ui-community") }}</div>
+    <div class="fr-panel-body">
+      <div class="fr-panel-stat-row">
+        <span><i class="fa-regular fa-comment fa-xs me-1" aria-hidden="true"></i>{{ t(k="ui-posts") }}</span>
+        <span class="fr-panel-stat-val">{{ total_threads | default(value=0) }}</span>
+      </div>
+      <div class="fr-panel-stat-row">
+        <span><i class="fa-solid fa-layer-group fa-xs me-1" aria-hidden="true"></i>{{ t(k="ui-categories") }}</span>
+        <span class="fr-panel-stat-val">{{ total_categories | default(value=0) }}</span>
+      </div>
+      {# Same credibility threshold as the counter band above. Gating one and not
+         the other left "Products 4 · Reviews 3" on screen anyway, which defeated
+         the point — the catalogue's size has to be withheld consistently or not
+         at all. Posts and Categories stay: they are healthy from day one. #}
+      {% if total_products and total_products >= stats_min_products %}
+      <div class="fr-panel-stat-row">
+        <span><i class="fa-solid fa-couch fa-xs me-1" aria-hidden="true"></i>{{ t(k="ui-products") }}</span>
+        <span class="fr-panel-stat-val">{{ total_products | default(value=0) | thousands }}</span>
+      </div>
+      <div class="fr-panel-stat-row">
+        <span><i class="fa-solid fa-star fa-xs me-1" aria-hidden="true"></i>{{ t(k="ui-reviews") }}</span>
+        <span class="fr-panel-stat-val">{{ total_reviews | default(value=0) | thousands }}</span>
+      </div>
+      {% endif %}
+      {# The rail's own "new post" button, matching /forum and the default theme's
+         homepage — the rail survives scrolling past the feed header, and it is
+         where a returning member looks for the action. Inside the stats body, so
+         it shares their exact left/right inset. #}
+      {% if current_user %}
+      <a href="/new-thread" class="btn btn-primary btn-sm w-100 mt-2">
+        <i class="fa-solid fa-plus me-1"></i>{{ t(k="ui-new-thread-2") }}
+      </a>
+      {% endif %}
+    </div>
+  </div>
+
+  {# Latest reviews — the sidebar home for review content now that it no longer
+     appears in the discussion feed. Ranked above "trending" because on a review
+     platform a fresh review is the more valuable signal. The panel markup is the
+     default theme's shared partial, so this theme no longer carries a hand-kept
+     copy of it. #}
+  {% include "default/templates/partials/latest_reviews_panel.html" %}
+
+  {# Active discussions — most-viewed from current feed #}
+  {% if threads %}
+  <div class="fr-panel">
+    <div class="fr-panel-header">{{ t(k="ui-trending-now") }}</div>
+    {% set hot = threads | sort(attribute="view_count") | reverse | slice(end=5) %}
+    {% for t in hot %}
+      <a href="/forum/t/{{ t.slug }}" class="fr-panel-row">
+        <div class="min-w-0 flex-grow-1">
+          <div class="small fw-medium text-body text-truncate lh-sm mb-1">{{ t.title }}</div>
+          <div class="d-flex align-items-center gap-2" style="font-size:.75rem;color:var(--bs-tertiary-color)">
+            <span><i class="fa-regular fa-comment fa-xs me-1" aria-hidden="true"></i>{{ t.reply_count }}</span>
+            <span><i class="fa-regular fa-eye fa-xs me-1" aria-hidden="true"></i>{{ t.view_count }}</span>
+          </div>
+        </div>
+      </a>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+</aside>
+{% endblock %}
+
+{% block scripts %}
+{# ?v= is not optional here — see the note in default/templates/home.html. An
+   unversioned URL means the browser keeps its cached copy and edits to the file
+   never reach the page. #}
+<script src="/static/js/ferum-page-home.js?v={{ asset_version() }}" defer></script>
+{% endblock %}

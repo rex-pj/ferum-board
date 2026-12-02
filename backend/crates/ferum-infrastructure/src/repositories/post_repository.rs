@@ -4,7 +4,7 @@ use sea_orm::prelude::*;
 use sea_orm::*;
 use uuid::Uuid;
 
-use crate::entities::{posts, threads};
+use crate::entities::{posts, sea_orm_active_enums, threads};
 use ferum_application::shared::AppError;
 use ferum_domain::models::post::{Post, PostStatus};
 use ferum_domain::repositories::post_repository::{NewPost, PostRepository};
@@ -21,17 +21,17 @@ impl PgPostRepository {
     }
 }
 
-fn entity_status_to_domain(s: &posts::PostStatus) -> PostStatus {
+fn entity_status_to_domain(s: &sea_orm_active_enums::PostStatus) -> PostStatus {
     match s {
-        posts::PostStatus::Pending => PostStatus::Pending,
-        posts::PostStatus::Published => PostStatus::Published,
+        sea_orm_active_enums::PostStatus::Pending => PostStatus::Pending,
+        sea_orm_active_enums::PostStatus::Published => PostStatus::Published,
     }
 }
 
-fn domain_status_to_entity(s: PostStatus) -> posts::PostStatus {
+fn domain_status_to_entity(s: PostStatus) -> sea_orm_active_enums::PostStatus {
     match s {
-        PostStatus::Pending => posts::PostStatus::Pending,
-        PostStatus::Published => posts::PostStatus::Published,
+        PostStatus::Pending => sea_orm_active_enums::PostStatus::Pending,
+        PostStatus::Published => sea_orm_active_enums::PostStatus::Published,
     }
 }
 
@@ -69,11 +69,11 @@ fn entity_to_domain(m: posts::Model) -> Post {
 /// `position_in_thread` so the two can never define "visible" differently.
 fn visibility_condition(viewer_id: Option<Uuid>) -> Condition {
     let mut condition =
-        Condition::any().add(posts::Column::Status.eq(posts::PostStatus::Published));
+        Condition::any().add(posts::Column::Status.eq(sea_orm_active_enums::PostStatus::Published));
     if let Some(viewer) = viewer_id {
         condition = condition.add(
             Condition::all()
-                .add(posts::Column::Status.eq(posts::PostStatus::Pending))
+                .add(posts::Column::Status.eq(sea_orm_active_enums::PostStatus::Pending))
                 .add(posts::Column::AuthorId.eq(viewer)),
         );
     }
@@ -82,11 +82,45 @@ fn visibility_condition(viewer_id: Option<Uuid>) -> Condition {
 
 #[async_trait]
 impl PostRepository for PgPostRepository {
+    async fn bodies_with_attachments(
+        &self,
+        after: Option<Uuid>,
+        limit: u64,
+    ) -> Result<Vec<(Uuid, String)>, AppError> {
+        let mut query = posts::Entity::find()
+            .select_only()
+            .column(posts::Column::Id)
+            .column(posts::Column::ContentMd)
+            // Narrows a full scan to the posts that could possibly matter. The
+            // leading wildcard means no index applies either way, but this keeps
+            // the rows *returned* to the few with images.
+            .filter(posts::Column::ContentMd.contains("/post-attachments/"))
+            .order_by_asc(posts::Column::Id)
+            .limit(limit);
+        if let Some(cursor) = after {
+            query = query.filter(posts::Column::Id.gt(cursor));
+        }
+        Ok(query.into_tuple::<(Uuid, String)>().all(&self.db).await?)
+    }
+
     async fn find_by_id(&self, id: Uuid) -> Result<Option<Post>, AppError> {
         Ok(posts::Entity::find_by_id(id)
             .one(&self.db)
             .await?
             .map(entity_to_domain))
+    }
+
+    async fn find_many_by_ids(&self, ids: &[Uuid]) -> Result<Vec<Post>, AppError> {
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        Ok(posts::Entity::find()
+            .filter(posts::Column::Id.is_in(ids.to_vec()))
+            .all(&self.db)
+            .await?
+            .into_iter()
+            .map(entity_to_domain)
+            .collect())
     }
 
     async fn list_by_thread(
@@ -102,7 +136,13 @@ impl PostRepository for PgPostRepository {
         let query = posts::Entity::find()
             .filter(posts::Column::ThreadId.eq(thread_id))
             .filter(visibility_condition(viewer_id))
-            .order_by_asc(posts::Column::CreatedAt);
+            .order_by_asc(posts::Column::CreatedAt)
+            // Tiebreaker: `created_at` alone is not a total order, and an
+            // ambiguous ORDER BY lets the planner return two same-instant rows
+            // in either order per page — so one can repeat on page 2 while the
+            // other is never shown. Bulk-seeded and imported threads produce
+            // exact ties routinely.
+            .order_by_asc(posts::Column::Id);
 
         let (total, rows) = tokio::try_join!(
             query.clone().count(&self.db),
@@ -142,12 +182,18 @@ impl PostRepository for PgPostRepository {
             .await?
             .ok_or(AppError::NotFound)?;
 
+        // Read the counter off the Model, not back out of the ActiveModel:
+        // `ActiveValue::unwrap` panics on `NotSet`, a different failure from
+        // `Option::unwrap` and one that a change in how this ActiveModel is
+        // built would introduce silently.
+        let next_edit_count = model.edit_count.saturating_add(1);
+
         let mut active: posts::ActiveModel = model.into();
         active.content_md = Set(content_md);
         active.content_html = Set(content_html);
         active.edited_at = Set(Some(Utc::now().fixed_offset()));
         active.edited_by_id = Set(Some(edited_by_id));
-        active.edit_count = Set(active.edit_count.clone().unwrap() + 1);
+        active.edit_count = Set(next_edit_count);
 
         let updated = active.update(&self.db).await?;
         Ok(entity_to_domain(updated))
@@ -192,17 +238,32 @@ impl PostRepository for PgPostRepository {
     async fn list_by_author(
         &self,
         author_id: Uuid,
+        category_ids: &[Uuid],
         page: u64,
         per_page: u64,
     ) -> Result<(Vec<Post>, u64), AppError> {
         use std::collections::HashMap;
 
+        // Fails closed: no visible category means no rows. Returning early also
+        // avoids emitting `IN ()`, which Sea-ORM renders as a false predicate
+        // but only by convention — this makes the intent explicit.
+        if category_ids.is_empty() {
+            return Ok((vec![], 0));
+        }
+
         let offset = (page.saturating_sub(1)) * per_page;
         let query = posts::Entity::find()
             .filter(posts::Column::AuthorId.eq(author_id))
             .filter(posts::Column::IsDeleted.eq(false))
-            .filter(posts::Column::Status.eq(posts::PostStatus::Published))
-            .order_by_desc(posts::Column::CreatedAt);
+            .filter(posts::Column::Status.eq(sea_orm_active_enums::PostStatus::Published))
+            // The category lives on the thread, so the visibility restriction
+            // has to reach it through a join.
+            .join(JoinType::InnerJoin, posts::Relation::Threads.def())
+            .filter(threads::Column::CategoryId.is_in(category_ids.to_vec()))
+            .filter(threads::Column::DeletedAt.is_null())
+            .order_by_desc(posts::Column::CreatedAt)
+            // Total order — see `list_by_thread`.
+            .order_by_desc(posts::Column::Id);
 
         let (total, rows) = tokio::try_join!(
             query.clone().count(&self.db),
@@ -245,14 +306,16 @@ impl PostRepository for PgPostRepository {
         let offset = (page.saturating_sub(1)) * per_page;
 
         let mut query = posts::Entity::find()
-            .filter(posts::Column::Status.eq(posts::PostStatus::Pending))
+            .filter(posts::Column::Status.eq(sea_orm_active_enums::PostStatus::Pending))
             .filter(posts::Column::IsDeleted.eq(false))
-            .order_by_asc(posts::Column::CreatedAt);
+            .order_by_asc(posts::Column::CreatedAt)
+            // Total order — see `list_by_thread`.
+            .order_by_asc(posts::Column::Id);
 
         // Both filters live on `threads`, so join once if either is present —
         // joining per-filter would duplicate the join and the result rows.
         if category_id.is_some() || allowed_category_ids.is_some() {
-            query = query.join(JoinType::InnerJoin, posts::Relation::Thread.def());
+            query = query.join(JoinType::InnerJoin, posts::Relation::Threads.def());
         }
         if let Some(cat_id) = category_id {
             query = query.filter(threads::Column::CategoryId.eq(cat_id));
@@ -284,8 +347,8 @@ impl PostRepository for PgPostRepository {
 
         // Confirm the target itself is visible to this viewer under the same
         // rule list_by_thread uses, otherwise "position" is meaningless.
-        let is_visible = target.status == posts::PostStatus::Published
-            || (target.status == posts::PostStatus::Pending && viewer_id == Some(target.author_id));
+        let is_visible = target.status == sea_orm_active_enums::PostStatus::Published
+            || (target.status == sea_orm_active_enums::PostStatus::Pending && viewer_id == Some(target.author_id));
         if !is_visible {
             return Ok(None);
         }

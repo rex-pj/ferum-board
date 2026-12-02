@@ -72,6 +72,68 @@ pub struct UserPreferences {
     pub email_notifications: serde_json::Value,
     pub muted_categories: Vec<Uuid>,
     pub watched_categories: Vec<Uuid>,
+    /// Chosen display language. `None` = never chosen, so negotiation falls
+    /// through to the cookie, `Accept-Language`, and finally the site default.
+    /// Storing an explicit `Some("en")` is a real choice and pins the user to
+    /// English even if the admin later changes the site default.
+    pub locale: Option<crate::Locale>,
+    /// IANA timezone for this user's timestamps. `None` (the default) means the
+    /// device's zone, which is the only option for a guest.
+    ///
+    /// A `String`, not a parsed zone: conversion happens in the browser, and
+    /// parsing here would pull a timezone database into a crate with no I/O.
+    /// **No email currently renders a date** — wire this in when one does.
+    pub timezone: Option<String>,
+}
+
+/// Which notification kinds a user wants emailed, as the
+/// `user_preferences.email_notifications` JSONB. Reactions, follows and system
+/// notices stay in-app — highest volume, lowest value.
+///
+/// **An absent key means DO NOT SEND.** Pre-existing accounts hold `{}` and stay
+/// silent until they opt in; new ones are written explicitly at registration.
+/// Defaulting a missing key to `true` would mail the entire existing community
+/// on first deploy, and the sending domain's reputation pays for that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EmailNotificationPrefs {
+    /// A reply to a thread this user started.
+    pub reply: bool,
+    /// An `@username` mention of this user.
+    pub mention: bool,
+}
+
+impl EmailNotificationPrefs {
+    /// What a newly registered account gets. Opt-out from here on.
+    pub const OPTED_IN: Self = Self {
+        reply: true,
+        mention: true,
+    };
+
+    /// Reads the stored JSON. Anything absent, non-boolean or malformed is `false`
+    /// — the safe direction, and it means a hand-edited row cannot turn mail on.
+    pub fn from_json(value: &serde_json::Value) -> Self {
+        let flag = |key: &str| value.get(key).and_then(serde_json::Value::as_bool) == Some(true);
+        Self {
+            reply: flag("reply"),
+            mention: flag("mention"),
+        }
+    }
+
+    pub fn to_json(self) -> serde_json::Value {
+        serde_json::json!({ "reply": self.reply, "mention": self.mention })
+    }
+
+    /// True when nothing at all would be emailed. Lets the unsubscribe endpoint
+    /// and the account page report state without duplicating the field list.
+    pub fn all_off(self) -> bool {
+        !self.reply && !self.mention
+    }
+
+    /// Every flag off — what a one-click unsubscribe link writes.
+    pub const OPTED_OUT: Self = Self {
+        reply: false,
+        mention: false,
+    };
 }
 
 impl Default for UserPreferences {
@@ -81,9 +143,17 @@ impl Default for UserPreferences {
             theme: "auto".to_string(),
             font_size: "medium".to_string(),
             layout: "comfortable".to_string(),
+            // `{}` — not `OPTED_IN`. This default is used when a user has no
+            // preferences row at all, which is the shape every pre-existing
+            // account has, so it must read as "off". Registration writes
+            // `OPTED_IN` explicitly instead.
             email_notifications: serde_json::json!({}),
             muted_categories: vec![],
             watched_categories: vec![],
+            locale: None,
+            // None = follow the device's zone. See the field's doc comment for
+            // why that is the default rather than UTC.
+            timezone: None,
         }
     }
 }

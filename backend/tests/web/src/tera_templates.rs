@@ -2,7 +2,7 @@
 //!
 //! `build_tera` fails closed on first-party templates (`frontend/templates/` and
 //! the built-in `default` theme), so a broken one makes `TeraEngine::new` return
-//! `Err` and these tests panic on the `expect`. Unit tests in `tera_engine.rs`
+//! `Err` and these tests panic on the `expect`. The tests in [`super::tera_engine`]
 //! cover that policy directly, against a synthetic tree.
 //!
 //! What these add is coverage of the *real* repository tree, and — because a user
@@ -25,13 +25,29 @@ fn frontend_dirs() -> (PathBuf, PathBuf, PathBuf) {
     )
 }
 
+fn locales_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("..")
+        .join("locales")
+}
+
+/// The real catalog, not a stub — so these tests also assert that the shipped
+/// `.ftl` files parse and that `t()` is wired end to end.
+async fn translator() -> std::sync::Arc<dyn ferum_application::ports::Translator> {
+    std::sync::Arc::new(
+        ferum_infrastructure::i18n::FluentTranslator::new(vec![locales_dir()]).await,
+    )
+}
+
 async fn engine() -> ferum_web::tera_engine::TeraEngine {
     let (themes, admin, static_dir) = frontend_dirs();
     assert!(
         admin.join("mod").join("log.html").is_file(),
         "fixture path wrong: no mod/log.html under {admin:?}"
     );
-    ferum_web::tera_engine::TeraEngine::new(themes, admin, static_dir)
+    ferum_web::tera_engine::TeraEngine::new(themes, admin, static_dir, translator().await)
         .expect("TeraEngine::new must succeed")
 }
 

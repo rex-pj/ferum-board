@@ -14,12 +14,13 @@ use super::super::require_moderator;
 pub async fn users(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
+    Extension(req_locale): Extension<crate::middleware::locale::RequestLocale>,
     Query(q): Query<ModPageQuery>,
 ) -> Result<impl IntoResponse, PageError> {
     let auth_user = require_page_auth(auth_user)?;
     require_moderator(&auth_user)?;
 
-    let page = q.page.unwrap_or(1).max(1);
+    let page = crate::utils::page_number(q.page).map_err(|_| PageError::NotFound)?;
     let per_page = 20u64;
     let search = q.q.clone();
 
@@ -71,11 +72,14 @@ pub async fn users(
         .collect();
 
     let mut ctx = Context::new();
-    ctx.insert("site", &site_ctx(&state).await);
-    ctx.insert("current_user", &CurrentUserCtx::from(&auth_user));
+    ctx.insert("site", &site_ctx(&state, &req_locale.locale).await);
+    ctx.insert(
+        "current_user",
+        &crate::handlers::pages::with_viewer_timezone(&state, &auth_user, CurrentUserCtx::from(&auth_user)).await,
+    );
     ctx.insert("users", &users_ctx);
     ctx.insert("q", &search.unwrap_or_default());
     ctx.insert("pagination", &PaginationCtx::simple(page, per_page, total));
 
-    render_admin(&state, "mod/users.html", &ctx).await
+    render_admin(&state, &req_locale, "mod/users.html", ctx).await
 }

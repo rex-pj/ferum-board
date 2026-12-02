@@ -15,13 +15,13 @@ use crate::view_models::page_context::{
 pub async fn users(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
+    Extension(req_locale): Extension<crate::middleware::locale::RequestLocale>,
     Query(q): Query<PageQuery>,
 ) -> Result<impl IntoResponse, PageError> {
     let auth_user = require_page_auth(auth_user)?;
     require_admin(&auth_user)?;
 
-    let page = q.page.unwrap_or(1).max(1);
-    let per_page = q.per_page.unwrap_or(20).min(100);
+    let (page, per_page) = crate::utils::paginate(q.page, q.per_page, 20, ferum_application::constants::MAX_LIST_PAGE_SIZE)?;
     let search = q.q.clone();
     let sort_by = q.sort_by.clone();
     let sort_dir = q.sort_dir.clone();
@@ -81,21 +81,25 @@ pub async fn users(
         .collect();
 
     let mut ctx = Context::new();
-    ctx.insert("site", &site_ctx(&state).await);
-    ctx.insert("current_user", &CurrentUserCtx::from(&auth_user));
+    ctx.insert("site", &site_ctx(&state, &req_locale.locale).await);
+    ctx.insert(
+        "current_user",
+        &crate::handlers::pages::with_viewer_timezone(&state, &auth_user, CurrentUserCtx::from(&auth_user)).await,
+    );
     ctx.insert("users", &users_ctx);
     ctx.insert("pagination", &PaginationCtx::simple(page, per_page, total));
     ctx.insert("search_query", &search.unwrap_or_default());
     ctx.insert("sort_by", &sort_by.unwrap_or_default());
     ctx.insert("sort_dir", &sort_dir.unwrap_or_else(|| "desc".to_string()));
 
-    render_admin(&state, "admin/users/list.html", &ctx).await
+    render_admin(&state, &req_locale, "admin/users/list.html", ctx).await
 }
 
 #[tracing::instrument(skip(state, auth_user), fields(user_id = %id))]
 pub async fn user_detail(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
+    Extension(req_locale): Extension<crate::middleware::locale::RequestLocale>,
     Path(id): Path<uuid::Uuid>,
 ) -> Result<impl IntoResponse, PageError> {
     let auth_user = require_page_auth(auth_user)?;
@@ -158,10 +162,13 @@ pub async fn user_detail(
     };
 
     let mut ctx = Context::new();
-    ctx.insert("site", &site_ctx(&state).await);
-    ctx.insert("current_user", &CurrentUserCtx::from(&auth_user));
+    ctx.insert("site", &site_ctx(&state, &req_locale.locale).await);
+    ctx.insert(
+        "current_user",
+        &crate::handlers::pages::with_viewer_timezone(&state, &auth_user, CurrentUserCtx::from(&auth_user)).await,
+    );
     ctx.insert("profile", &profile);
     ctx.insert("all_roles", &all_roles_ctx);
 
-    render_admin(&state, "admin/users/detail.html", &ctx).await
+    render_admin(&state, &req_locale, "admin/users/detail.html", ctx).await
 }

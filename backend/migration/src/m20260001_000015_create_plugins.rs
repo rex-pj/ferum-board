@@ -12,6 +12,68 @@ impl MigrationName for Migration {
     }
 }
 
+/// Name of the low-privilege role every plugin query runs as.
+///
+/// One shared role, not one per plugin: roles are cluster-wide objects while
+/// plugins are per-database, and a role-per-plugin would leak objects across
+/// databases sharing this cluster. Isolation *between* plugins is still enforced
+/// — each plugin's schema is granted separately, and `PgPluginDbGateway` pins
+/// `search_path` to the calling plugin's own schema.
+pub const PLUGIN_DB_ROLE: &str = "ferum_plugin";
+
+/// Creates the role plugin SQL executes as, so Postgres owns the boundary
+/// rather than a substring denylist — which `FROM "public".users` walked
+/// straight through.
+///
+/// **No grants at all**, which is sufficient: table privileges are never given
+/// to `PUBLIC` by default, so only schemas `provision_schema` grants become
+/// reachable, and no `REVOKE` is needed.
+///
+/// Tolerates failure — `CREATE ROLE` needs `CREATEROLE`, which a managed
+/// Postgres user may lack, and blocking startup would be worse. The gateway then
+/// logs loudly and falls back to denylist-only enforcement.
+async fn create_plugin_db_role(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
+    let conn = manager.get_connection();
+
+    conn.execute_unprepared(&format!(
+        r#"
+        DO $$
+        BEGIN
+            CREATE ROLE {PLUGIN_DB_ROLE} NOLOGIN;
+        EXCEPTION
+            WHEN duplicate_object THEN
+                RAISE NOTICE 'role {PLUGIN_DB_ROLE} already exists, leaving as is';
+            WHEN insufficient_privilege THEN
+                RAISE WARNING
+                    'could not create role {PLUGIN_DB_ROLE} (no CREATEROLE). Plugin SQL will fall back to denylist-only enforcement.';
+        END
+        $$;
+        "#
+    ))
+    .await?;
+
+    // `SET ROLE` requires membership unless the caller is a superuser. Granting
+    // the role to the connected user keeps this working for the ordinary,
+    // non-superuser deployment too.
+    conn.execute_unprepared(&format!(
+        r#"
+        DO $$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{PLUGIN_DB_ROLE}') THEN
+                EXECUTE format('GRANT {PLUGIN_DB_ROLE} TO %I', current_user);
+            END IF;
+        EXCEPTION
+            WHEN insufficient_privilege THEN
+                RAISE WARNING 'could not grant {PLUGIN_DB_ROLE} to current_user';
+        END
+        $$;
+        "#
+    ))
+    .await?;
+
+    Ok(())
+}
+
 #[derive(Iden)]
 pub enum Plugins {
     Table,
@@ -385,9 +447,15 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
+        create_plugin_db_role(manager).await?;
+
         Ok(())
     }
 
+    /// `ferum_plugin` is deliberately NOT dropped here. A role is cluster-wide,
+    /// so it may still hold grants on plugin schemas in another database, and
+    /// `DROP ROLE` errors while any grant remains — turning a routine rollback
+    /// into a hard failure. An unused NOLOGIN role costs nothing to leave behind.
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
             .drop_table(Table::drop().table(PluginLogs::Table).if_exists().to_owned())

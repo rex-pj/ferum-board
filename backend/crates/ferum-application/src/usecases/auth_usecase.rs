@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,14 +7,14 @@ use uuid::Uuid;
 
 use crate::constants::{
     DEFAULT_ACCOUNT_LOCKOUT_ATTEMPTS, DEFAULT_ACCOUNT_LOCKOUT_DURATION_MINUTES,
-    PASSWORD_RESET_TOKEN_TTL_SECS,
+    EMAIL_VERIFICATION_TOKEN_TTL_SECS, PASSWORD_RESET_TOKEN_TTL_SECS,
 };
 use crate::ports::{
     CacheService, ForumJob, HookContext, HookDecision, JobQueue,
     NullPluginRuntime, PasswordHasher, PluginHookRuntime, TokenService,
 };
 use super::{build_access_token_claims, refresh_token_key};
-use crate::shared::{AppError, OptionExt};
+use crate::shared::{email_log_key, AppError, OptionExt};
 use ferum_domain::models::user::{TrustLevel, User};
 use ferum_domain::repositories::role_repository::RoleRepository;
 use ferum_domain::repositories::site_config_repository::{
@@ -32,9 +33,13 @@ pub struct AuthUseCase {
     pub jobs: Arc<dyn JobQueue>,
     pub plugin_runtime: Arc<dyn PluginHookRuntime>,
     pub site_config: Option<Arc<dyn SiteConfigRepository>>,
-    /// When true, newly registered users are immediately verified (no email required).
-    /// Set to true when SMTP_HOST is not configured.
-    pub auto_verify_email: bool,
+    /// When true, newly registered users are immediately verified (no email required),
+    /// because no SMTP transport is configured to deliver a verification mail.
+    ///
+    /// Shared state rather than a captured `bool`: SMTP is editable at runtime from
+    /// `/admin/settings`, and a stale value here would let registrations skip email
+    /// verification long after mail started working.
+    pub auto_verify_email: Arc<AtomicBool>,
 }
 
 impl AuthUseCase {
@@ -57,12 +62,20 @@ impl AuthUseCase {
             jobs,
             plugin_runtime: Arc::new(NullPluginRuntime),
             site_config: None,
-            auto_verify_email: false,
+            auto_verify_email: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    pub fn with_auto_verify_email(mut self, enabled: bool) -> Self {
-        self.auto_verify_email = enabled;
+    /// Fixed value, for callers with no reloadable transport (tests, tooling).
+    pub fn with_auto_verify_email(self, enabled: bool) -> Self {
+        self.auto_verify_email.store(enabled, Ordering::Relaxed);
+        self
+    }
+
+    /// Shares the mail transport's own flag, so the decision tracks SMTP being
+    /// configured or cleared at runtime. Preferred over [`Self::with_auto_verify_email`].
+    pub fn with_auto_verify_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.auto_verify_email = flag;
         self
     }
 
@@ -92,12 +105,10 @@ impl AuthUseCase {
         }
 
         if !crate::validators::validate_username(&cmd.username) {
-            return Err(AppError::unprocessable(
-                "Username must be 3–30 chars, alphanumeric/underscore/hyphen",
-            ));
+            return Err(AppError::invalid("invalid_username_format"));
         }
         if !crate::validators::validate_password(&cmd.password) {
-            return Err(AppError::unprocessable(crate::validators::PASSWORD_REQUIREMENTS));
+            return Err(AppError::invalid("password_requirements"));
         }
 
         let email = cmd.email.to_lowercase();
@@ -150,21 +161,56 @@ impl AuthUseCase {
                 .await;
         }
 
-        if self.auto_verify_email {
+        // Writing the keys EXPLICITLY here is what separates new members from
+        // existing ones: an absent key reads as "off", and pre-existing accounts
+        // hold `{}`. Defaulting a missing key to "on" instead would mail the
+        // whole existing membership on first deploy.
+        //
+        // Best-effort — the account and its roles already exist, and the only
+        // cost of losing this is toggles the member can set themselves.
+        let prefs = ferum_domain::models::UserPreferences {
+            user_id: user.id,
+            email_notifications: ferum_domain::models::EmailNotificationPrefs::OPTED_IN.to_json(),
+            ..Default::default()
+        };
+        if let Err(e) = self.users.upsert_preferences(prefs).await {
+            tracing::warn!(error = %e, user_id = %user.id, "could not write default email preferences");
+        }
+
+        if self.auto_verify_email.load(Ordering::Relaxed) {
             self.users.set_email_verified(user.id).await?;
             self.users.set_trust_level(user.id, TrustLevel::Basic).await?;
         } else {
-            let token = self.tokens.mint_email_token(user.id, "email_verification")?;
+            let token = self.tokens.mint_email_token(user.id, "email_verification", EMAIL_VERIFICATION_TOKEN_TTL_SECS)?;
             self.jobs
                 .enqueue(ForumJob::SendEmailVerification {
                     user_id: user.id,
                     email,
                     token,
+                    locale: cmd.locale.clone(),
                 })
                 .await?;
         }
 
         Ok(user)
+    }
+
+    /// The language to write an email to `user_id` in.
+    ///
+    /// Always the *recipient's* stored preference, never the actor's: a member
+    /// reading the site in Vietnamese who triggers a notification to an English
+    /// member must not send them a Vietnamese email.
+    ///
+    /// Falls back to the site default when the user has never chosen, or when the
+    /// lookup fails — an email in the wrong language still beats no email.
+    async fn recipient_locale(&self, user_id: Uuid) -> ferum_domain::Locale {
+        match self.users.get_preferences(user_id).await {
+            Ok(prefs) => prefs.locale.unwrap_or_default(),
+            Err(e) => {
+                tracing::warn!(error = %e, %user_id, "could not read recipient locale, using default");
+                ferum_domain::Locale::default_locale()
+            }
+        }
     }
 
     // ─── Verify email ─────────────────────────────────────────────────────────
@@ -195,12 +241,14 @@ impl AuthUseCase {
     pub async fn resend_verification_email(&self, email: &str) -> Result<(), AppError> {
         if let Some(user) = self.users.find_by_email(&email.to_lowercase()).await? {
             if !user.is_email_verified {
-                let token = self.tokens.mint_email_token(user.id, "email_verification")?;
+                let token = self.tokens.mint_email_token(user.id, "email_verification", EMAIL_VERIFICATION_TOKEN_TTL_SECS)?;
+                let locale = self.recipient_locale(user.id).await;
                 self.jobs
                     .enqueue(ForumJob::SendEmailVerification {
                         user_id: user.id,
                         email: user.email,
                         token,
+                        locale,
                     })
                     .await?;
             }
@@ -212,17 +260,17 @@ impl AuthUseCase {
 
     #[tracing::instrument(skip_all)]
     pub async fn login(&self, cmd: LoginCmd) -> Result<LoginResult, AppError> {
-        let user_opt = self.users.find_by_email(&cmd.email.to_lowercase()).await?;
-
-        if user_opt.is_none() {
+        let Some(mut user) = self.users.find_by_email(&cmd.email.to_lowercase()).await? else {
             let _ = self
                 .hasher
                 .verify(&cmd.password, "$2b$12$invalidhashpaddinginvalidhashpa")
                 .await;
-            tracing::warn!(email = %cmd.email.to_lowercase(), "login failed: unknown email");
+            // Hashed, not raw: this branch fires for addresses that have no
+            // account, and users paste passwords into this field. See
+            // `email_log_key`.
+            tracing::warn!(email = %email_log_key(&cmd.email), "login failed: unknown email");
             return Err(AppError::Unauthorized);
-        }
-        let mut user = user_opt.unwrap();
+        };
 
         if user.is_account_locked() {
             let _ = self
@@ -341,6 +389,23 @@ impl AuthUseCase {
     #[tracing::instrument(skip_all, fields(user_id = %user_id))]
     pub async fn logout(&self, user_id: Uuid, refresh_token: &str) -> Result<(), AppError> {
         self.cache.del(&refresh_token_key(user_id, refresh_token)).await?;
+        // Dropping the refresh token alone left the *access* token usable until
+        // its own expiry — logging out did not actually end the session for
+        // anyone holding a copy of the cookie.
+        crate::usecases::invalidate_sessions(self.cache.as_ref(), user_id).await;
+        Ok(())
+    }
+
+    /// Logout when the refresh token is not available (expired, or a client that
+    /// only ever held the access token). Revoking the access token still has to
+    /// happen — otherwise "log out" is purely cosmetic for that caller.
+    #[tracing::instrument(skip(self), fields(user_id = %user_id))]
+    pub async fn logout_all(&self, user_id: Uuid) -> Result<(), AppError> {
+        self.cache
+            .del_prefix(&crate::usecases::refresh_token_prefix(user_id))
+            .await
+            .ok();
+        crate::usecases::invalidate_sessions(self.cache.as_ref(), user_id).await;
         Ok(())
     }
 
@@ -349,9 +414,14 @@ impl AuthUseCase {
     #[tracing::instrument(skip_all)]
     pub async fn forgot_password(&self, email: &str) -> Result<(), AppError> {
         if let Some(user) = self.users.find_by_email(&email.to_lowercase()).await? {
-            let token = self.tokens.mint_email_token(user.id, "password_reset")?;
+            let token = self.tokens.mint_email_token(user.id, "password_reset", PASSWORD_RESET_TOKEN_TTL_SECS)?;
+            let locale = self.recipient_locale(user.id).await;
             self.jobs
-                .enqueue(ForumJob::SendPasswordResetEmail { email: user.email, token })
+                .enqueue(ForumJob::SendPasswordResetEmail {
+                    email: user.email,
+                    token,
+                    locale,
+                })
                 .await?;
         }
         Ok(())
@@ -362,7 +432,7 @@ impl AuthUseCase {
     #[tracing::instrument(skip_all)]
     pub async fn reset_password(&self, cmd: ResetPasswordCmd) -> Result<(), AppError> {
         if !crate::validators::validate_password(&cmd.new_password) {
-            return Err(AppError::unprocessable(crate::validators::PASSWORD_REQUIREMENTS));
+            return Err(AppError::invalid("password_requirements"));
         }
 
         let user_id = self
@@ -381,6 +451,11 @@ impl AuthUseCase {
 
         let hash = self.hasher.hash(&cmd.new_password).await?;
         self.users.set_password_hash(user_id, hash).await?;
+
+        // A password reset is usually a response to compromise, so it has to end
+        // every session, not just the access tokens: a surviving refresh token
+        // keeps minting fresh ones straight past the session epoch.
+        crate::usecases::revoke_all_sessions(self.cache.as_ref(), user_id).await;
 
         Ok(())
     }
@@ -419,6 +494,12 @@ pub struct RegisterCmd {
     pub username: String,
     pub email: String,
     pub password: String,
+    /// Language the visitor was reading the site in when they signed up.
+    ///
+    /// A brand-new account has no stored preference yet, so the request locale is
+    /// the only evidence of what language this person reads — and the
+    /// verification email is the very first thing they receive.
+    pub locale: ferum_domain::Locale,
 }
 
 #[derive(Debug)]

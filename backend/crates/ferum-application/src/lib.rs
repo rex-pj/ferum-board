@@ -1,7 +1,10 @@
 pub mod constants;
+pub mod digest;
 pub mod dto;
+pub mod email_template;
 pub mod event_bus;
 pub use event_bus::EventPublisher;
+pub mod image_pipeline;
 pub mod permission;
 pub mod ports;
 pub mod shared;

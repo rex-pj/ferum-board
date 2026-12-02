@@ -8,9 +8,10 @@ use uuid::Uuid;
 use sea_orm::sea_query::extension::postgres::PgExpr;
 use sea_orm::sea_query::{Alias, CaseStatement, Expr, Func, Order, PostgresQueryBuilder, Query, SimpleExpr, SubQueryStatement};
 
-use crate::entities::{roles, user_avatars, user_covers, user_muted_categories, user_preferences, user_roles, user_watched_categories, users};
+use crate::entities::{roles, sea_orm_active_enums, user_avatars, user_covers, user_muted_categories, user_preferences, user_roles, user_watched_categories, users};
 use ferum_application::shared::AppError;
 use ferum_domain::models::user::{TrustLevel, User, UserPreferences};
+use ferum_domain::Locale;
 use ferum_domain::repositories::user_repository::{NewUser, UpdateUser, UserRepository};
 
 use crate::observability::slow_query_threshold_ms;
@@ -87,8 +88,8 @@ fn user_select() -> sea_orm::Select<users::Entity> {
         .column_as(user_avatars::Column::FileKey, "avatar_key")
         .column_as(user_covers::Column::FileKey, "cover_key")
         .column_as(primary_role_subexpr(), "primary_role_slug")
-        .join(JoinType::LeftJoin, users::Relation::UserAvatar.def())
-        .join(JoinType::LeftJoin, users::Relation::UserCover.def())
+        .join(JoinType::LeftJoin, users::Relation::UserAvatars.def())
+        .join(JoinType::LeftJoin, users::Relation::UserCovers.def())
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -156,13 +157,13 @@ fn row_to_domain(row: UserRow) -> User {
     }
 }
 
-fn domain_trust_to_entity(level: &TrustLevel) -> users::TrustLevel {
+pub(crate) fn domain_trust_to_entity(level: &TrustLevel) -> sea_orm_active_enums::TrustLevel {
     match level {
-        TrustLevel::New => users::TrustLevel::New,
-        TrustLevel::Basic => users::TrustLevel::Basic,
-        TrustLevel::Member => users::TrustLevel::Member,
-        TrustLevel::Regular => users::TrustLevel::Regular,
-        TrustLevel::Leader => users::TrustLevel::Leader,
+        TrustLevel::New => sea_orm_active_enums::TrustLevel::New,
+        TrustLevel::Basic => sea_orm_active_enums::TrustLevel::Basic,
+        TrustLevel::Member => sea_orm_active_enums::TrustLevel::Member,
+        TrustLevel::Regular => sea_orm_active_enums::TrustLevel::Regular,
+        TrustLevel::Leader => sea_orm_active_enums::TrustLevel::Leader,
     }
 }
 
@@ -206,9 +207,16 @@ impl UserRepository for PgUserRepository {
         Ok(result)
     }
 
+    /// Case-insensitive, and load-bearing: `extract_mentions` lowercases what it
+    /// captures, so a `=` comparison made `@TrungLe` resolve to no row and the
+    /// notification silently never arrive. The same lookup backs `register`'s
+    /// uniqueness check, so `Alice` could join an existing `alice`.
+    ///
+    /// `lower()` on both sides, matching `idx_users_username_lower` so this stays
+    /// an index scan.
     async fn find_by_username(&self, username: &str) -> Result<Option<User>, AppError> {
         Ok(user_select()
-            .filter(users::Column::Username.eq(username))
+            .filter(Expr::expr(Func::lower(Expr::col(users::Column::Username))).eq(username.to_lowercase()))
             .into_model::<UserRow>()
             .one(&self.db)
             .await?
@@ -454,11 +462,32 @@ impl UserRepository for PgUserRepository {
                 .all(&self.db),
         )?;
 
-        let (theme, font_size, layout, email_notifications) = match prefs_row {
-            Some(m) => (m.theme, m.font_size, m.layout, m.email_notifications),
+        let (theme, font_size, layout, email_notifications, locale, timezone) = match prefs_row {
+            Some(m) => (
+                m.theme,
+                m.font_size,
+                m.layout,
+                m.email_notifications,
+                // A tag that no longer parses — a locale removed from the roster,
+                // or a hand-edited row — reads as "never chosen" rather than
+                // failing the whole preferences load.
+                m.locale.as_deref().and_then(Locale::parse),
+                // Same tolerance for the zone: an empty string is not a value
+                // any consumer can use, and treating it as "never chosen" means
+                // the client falls back to the device zone rather than
+                // rendering nothing.
+                m.timezone.filter(|t| !t.trim().is_empty()),
+            ),
             None => {
                 let d = UserPreferences::default();
-                (d.theme, d.font_size, d.layout, d.email_notifications)
+                (
+                    d.theme,
+                    d.font_size,
+                    d.layout,
+                    d.email_notifications,
+                    d.locale,
+                    d.timezone,
+                )
             }
         };
 
@@ -470,6 +499,8 @@ impl UserRepository for PgUserRepository {
             email_notifications,
             muted_categories: muted_rows.into_iter().map(|m| m.category_id).collect(),
             watched_categories: watched_rows.into_iter().map(|m| m.category_id).collect(),
+            locale,
+            timezone,
         })
     }
 
@@ -482,6 +513,8 @@ impl UserRepository for PgUserRepository {
             email_notifications,
             muted_categories,
             watched_categories,
+            locale,
+            timezone,
         } = prefs;
 
         let txn = self.db.begin().await?;
@@ -492,6 +525,14 @@ impl UserRepository for PgUserRepository {
             font_size: Set(font_size),
             layout: Set(layout),
             email_notifications: Set(email_notifications),
+            locale: Set(locale.map(|l| l.to_string())),
+            timezone: Set(timezone),
+            // `NotSet`, deliberately: the previous hand-maintained entity did not
+            // model this column at all, so no write path has ever populated it.
+            // Regeneration surfaced it; leaving it unwritten keeps behaviour
+            // identical rather than quietly starting to maintain a timestamp
+            // nothing reads. See the note in the upgrade summary.
+            updated_at: NotSet,
         })
         .on_conflict(
             OnConflict::column(user_preferences::Column::UserId)
@@ -500,6 +541,8 @@ impl UserRepository for PgUserRepository {
                     user_preferences::Column::FontSize,
                     user_preferences::Column::Layout,
                     user_preferences::Column::EmailNotifications,
+                    user_preferences::Column::Locale,
+                    user_preferences::Column::Timezone,
                 ])
                 .to_owned(),
         )
@@ -624,7 +667,7 @@ impl UserRepository for PgUserRepository {
             .build(PostgresQueryBuilder);
 
         self.db
-            .execute(Statement::from_sql_and_values(DbBackend::Postgres, sql, values))
+            .execute_raw(Statement::from_sql_and_values(DbBackend::Postgres, sql, values))
             .await?;
         Ok(())
     }
@@ -634,7 +677,7 @@ impl UserRepository for PgUserRepository {
             .col_expr(
                 users::Column::PostCount,
                 Func::greatest(vec![
-                    Expr::val(0i32).into(),
+                    Expr::val(0i32),
                     Expr::col(users::Column::PostCount).add(delta),
                 ])
                 .into(),
@@ -650,9 +693,9 @@ impl UserRepository for PgUserRepository {
             .col_expr(
                 users::Column::TrustScore,
                 Func::greatest(vec![
-                    Expr::val(0i32).into(),
+                    Expr::val(0i32),
                     Func::least(vec![
-                        Expr::val(100i32).into(),
+                        Expr::val(100i32),
                         Expr::col(users::Column::TrustScore).add(amount),
                     ])
                     .into(),

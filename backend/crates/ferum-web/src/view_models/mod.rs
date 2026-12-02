@@ -11,6 +11,7 @@ pub mod category;
 pub mod lookup;
 pub mod notification;
 pub mod post;
+pub mod product;
 pub mod reaction;
 pub mod report;
 pub mod role;
@@ -22,6 +23,32 @@ pub mod user;
 pub mod plugin;
 pub mod webhook;
 pub mod page_context;
+
+// ─── Shared query-param deserializers ─────────────────────────────────────────
+
+/// Optional UUID query param: blank is absent, malformed is an error.
+///
+/// Blank matters because a `<select>`'s "All" submits `field=`, and a bare
+/// `Option<Uuid>` fails the whole extractor on it — one cleared dropdown 400s
+/// the request.
+///
+/// **Prefer this over [`product::empty_string_as_none_uuid`]**, which also
+/// swallows unparseable values: right for SSR filters, wrong for a JSON API
+/// where a silently dropped filter returns results nobody asked for.
+pub fn blank_as_none_uuid<'de, D>(deserializer: D) -> Result<Option<uuid::Uuid>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let raw = Option::<String>::deserialize(deserializer)?;
+    match raw.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(v) => v
+            .parse::<uuid::Uuid>()
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
 
 // ─── Shared author info ───────────────────────────────────────────────────────
 

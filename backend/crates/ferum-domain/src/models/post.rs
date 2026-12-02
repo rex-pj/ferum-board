@@ -46,6 +46,22 @@ pub struct Post {
 }
 
 impl Post {
+    /// The `(markdown, html)` a **reader** may see — empty for a deleted post.
+    ///
+    /// Deletion is soft, so the row keeps its text for moderator review and for
+    /// `sync_attachment_refs`. Redaction is therefore a read-time rule that
+    /// **every reader path must apply** — the JSON API once lacked it and served
+    /// the full text of every deleted post to anyone.
+    ///
+    /// One definition here so a third reader cannot repeat the omission.
+    pub fn readable_content(&self) -> (&str, &str) {
+        if self.is_deleted {
+            ("", "")
+        } else {
+            (&self.content_md, &self.content_html)
+        }
+    }
+
     /// `edit_window_hours` comes from site_config (`post_edit_window_hours`) —
     /// the caller resolves it so admin changes apply to posts and threads alike.
     pub fn is_editable_by_author(&self, now: DateTime<Utc>, edit_window_hours: i64) -> bool {

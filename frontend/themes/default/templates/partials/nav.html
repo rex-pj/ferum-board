@@ -4,16 +4,15 @@
     {# Mobile hamburger — toggles sidebar drawer #}
     <button class="fr-topbar-menu-btn d-lg-none" type="button"
             data-action="toggle-sidebar"
-            aria-label="Open menu" aria-controls="mobileSidebar" aria-expanded="false" id="sidebarToggleBtn">
+            aria-label="{{ t(k='ui-open-menu') }}" aria-controls="mobileSidebar" aria-expanded="false" id="sidebarToggleBtn">
       <i class="fa-solid fa-bars" aria-hidden="true"></i>
     </button>
 
-    {# Brand #}
     <a href="/" class="fr-topbar-brand">
       {% if site.logo_url %}
         <img src="{{ site.logo_url }}" alt="{{ site.name }}" class="fr-brand-img">
       {% else %}
-        <span class="fr-brand-mark" aria-hidden="true">F</span>
+        <span class="fr-brand-mark" aria-hidden="true">{{ site.name | truncate(length=1, end="") | upper }}</span>
       {% endif %}
       <span class="fr-brand-text">
         <span class="fr-brand-name">{{ site.name }}</span>
@@ -23,20 +22,65 @@
       </span>
     </a>
 
-    {# Search bar #}
-    <form class="fr-topbar-search" action="/search" method="get" role="search">
-      <button type="submit" class="fr-topbar-search-btn" aria-label="Search">
+    {# Search bar. On desktop it sits inline between brand and actions. On mobile
+       it collapses to the icon button below; toggling adds `.search-open` to the
+       topbar, which drops this form as a full-width bar under the header (see the
+       mobile rules in theme.css and initSearchToggle in ferum-utils.js). #}
+    <form class="fr-topbar-search" id="topbarSearch" action="/search" method="get" role="search">
+      <button type="submit" class="fr-topbar-search-btn" aria-label="{{ t(k='ui-search') }}">
         <i class="fa-solid fa-magnifying-glass fr-topbar-search-icon" aria-hidden="true"></i>
       </button>
-      <input type="search" name="q" placeholder="Search discussions…" autocomplete="off"
-             aria-label="Search">
+      {# Echo the active query so the bar keeps state after a search. `query` is
+         only set on the search page; every other page leaves it unset, hence the
+         default. Without this the term vanishes from the masthead the moment
+         results load, even though the URL still carries it. #}
+      <input type="search" name="q" value="{{ query | default(value='') }}"
+             placeholder="{{ t(k='ui-search-placeholder-everything') }}" autocomplete="off"
+             aria-label="{{ t(k='ui-search') }}">
     </form>
 
-    {# Right actions #}
     <div class="fr-topbar-actions">
 
+      {# Mobile-only search trigger. Reveals the form above as a full-width drop
+         bar; on desktop the inline bar is always visible so this is hidden. #}
+      <button type="button" class="fr-icon-btn fr-topbar-search-toggle d-lg-none"
+              data-action="toggle-search"
+              aria-label="{{ t(k='ui-search') }}" aria-controls="topbarSearch" aria-expanded="false">
+        <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
+      </button>
+
+      {# Language switcher sits to the LEFT of the theme toggle: both are
+         display preferences, and the language choice is the more consequential
+         of the two, so it reads first.
+         Only rendered when the site actually speaks more than one language, so a
+         single-language forum gets no dead control. Works for guests too —
+         PUT /api/locale sets the cookie without an account. #}
+      {% if available_locales and available_locales | length > 1 %}
+      <div class="dropdown">
+        <button type="button" class="fr-icon-btn" data-bs-toggle="dropdown" data-bs-display="static"
+                aria-expanded="false"
+                aria-label="{{ t(k='nav-change-language') }}"
+                title="{{ t(k='nav-change-language') }}">
+          <i class="fa-solid fa-language" aria-hidden="true"></i>
+        </button>
+        <ul class="dropdown-menu dropdown-menu-end">
+          <li><h6 class="dropdown-header">{{ t(k="nav-language") }}</h6></li>
+          {% for alt in available_locales %}
+          <li>
+            <button type="button"
+                    class="dropdown-item d-flex align-items-center gap-2{% if alt == locale %} active{% endif %}"
+                    data-ferum-locale="{{ alt }}">
+              <i class="fa-solid fa-check{% if alt != locale %} invisible{% endif %}" aria-hidden="true"></i>
+              {{ t(k="language-name-" ~ alt) }}
+            </button>
+          </li>
+          {% endfor %}
+        </ul>
+      </div>
+      {% endif %}
+
       {# Theme toggle — wired up by ferum-utils.js via [data-ferum-theme-btn] #}
-      <button type="button" class="fr-icon-btn" data-ferum-theme-btn aria-label="Toggle theme" title="Toggle dark/light mode">
+      <button type="button" class="fr-icon-btn" data-ferum-theme-btn aria-label="{{ t(k='ui-toggle-theme') }}" title="{{ t(k='ui-toggle-dark-light-mode') }}">
         <i class="fa-solid fa-moon" aria-hidden="true"></i>
       </button>
 
@@ -55,8 +99,8 @@
 
       {% else %}
         {# Hidden below lg — the mobile bottom nav already has Login/Register. #}
-        <a href="/login" class="btn btn-outline-primary btn-sm d-none d-lg-inline-flex">Log in</a>
-        <a href="/register" class="btn btn-primary btn-sm d-none d-lg-inline-flex">Register</a>
+        <a href="/login" class="btn btn-outline-primary btn-sm d-none d-lg-inline-flex">{{ t(k="ui-log-in") }}</a>
+        <a href="/register" class="btn btn-primary btn-sm d-none d-lg-inline-flex">{{ t(k="ui-register") }}</a>
       {% endif %}
 
       {# Plugin slot: navbar_end — plugins inject Web Components here #}
@@ -68,15 +112,13 @@
   </div>
 </header>
 
-{# Mobile sidebar drawer #}
+{# Mobile sidebar drawer. Layout and hidden state live in _layout.css
+   (#mobileSidebar) — nothing inline, both so the panel can animate closed and
+   so a child theme can restyle it. #}
 <div id="mobileSidebar"
-     style="display:none;position:fixed;inset:var(--fr-topbar-height) 0 0 0;z-index:1040;flex-direction:row;"
-     role="dialog" aria-modal="true" aria-label="Navigation menu">
-  <div class="fr-sidebar-left"
-       style="box-shadow:4px 0 24px rgba(0,0,0,0.18);">
+     role="dialog" aria-modal="true" aria-label="{{ t(k='ui-navigation-menu') }}">
+  <div class="fr-sidebar-left">
     {% include "default/templates/partials/sidebar_left.html" %}
   </div>
-  <div class="fr-drawer-backdrop"
-       style="flex:1;background:rgba(0,0,0,0.45);"
-       data-action="toggle-sidebar"></div>
+  <div class="fr-drawer-backdrop" data-action="toggle-sidebar"></div>
 </div>

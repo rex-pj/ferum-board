@@ -26,8 +26,6 @@ pub trait PluginRepository: Send + Sync {
 
     // ── Hook management ───────────────────────────────────────────────────────
     async fn hooks_for_plugin(&self, plugin_id: Uuid) -> Result<Vec<PluginHook>, AppError>;
-    /// Returns active hooks for a given hook name, sorted by priority ASC.
-    async fn active_hooks_for(&self, hook_name: &str) -> Result<Vec<PluginHook>, AppError>;
     async fn create_hook(&self, data: NewPluginHook) -> Result<PluginHook, AppError>;
     async fn delete_hooks_for_plugin(&self, plugin_id: Uuid) -> Result<(), AppError>;
     async fn update_hook_avg_ms(&self, hook_id: Uuid, avg_ms: i32) -> Result<(), AppError>;
@@ -46,6 +44,13 @@ pub trait PluginRepository: Send + Sync {
 
     // ── Log management ────────────────────────────────────────────────────────
     async fn append_log(&self, entry: NewPluginLog) -> Result<(), AppError>;
+    /// Insert many log entries in one statement.
+    ///
+    /// Plugin logging is caller-driven — a loop in plugin script can emit
+    /// thousands of entries — so the write path has to cost one round trip per
+    /// batch rather than one per line, or logging becomes a way to exhaust the
+    /// connection pool.
+    async fn append_logs_batch(&self, entries: Vec<NewPluginLog>) -> Result<(), AppError>;
     async fn get_logs(
         &self,
         plugin_id: Uuid,

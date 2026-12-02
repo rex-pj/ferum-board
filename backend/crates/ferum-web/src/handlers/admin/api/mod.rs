@@ -1,8 +1,12 @@
 pub mod categories;
 pub mod config;
+pub mod email;
 pub mod plugins;
+pub mod products;
 pub mod reports;
 pub mod roles;
 pub mod stats;
+pub mod email_templates;
+pub mod storage;
 pub mod users;
 pub mod webhooks;

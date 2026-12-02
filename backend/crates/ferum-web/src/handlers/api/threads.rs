@@ -6,39 +6,27 @@ use uuid::Uuid;
 
 use crate::app_state::AppState;
 use crate::middleware::{AuthUser, AuthUserExt};
+use crate::utils::{validate_upload_image, ImageKind};
 use crate::view_models::thread::{
     MarkSolvedRequest, MoveThreadRequest, ThreadListQuery, ThreadResponse,
 };
 use crate::view_models::{DataResponse, HandlerResult, PagedResponse};
+use ferum_application::constants::MAX_THUMBNAIL_BYTES;
 use ferum_application::permission::PermissionChecker;
 use ferum_application::shared::AppError;
 use ferum_application::usecases::thread_usecase::CreateThreadCmd;
-use ferum_domain::repositories::thread_repository::ThreadSort;
+use ferum_domain::repositories::thread_repository::parse_feed_query;
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
+/// Thumbnail rules = the shared image rules, under the thumbnail limit.
+///
+/// `ThreadUseCase::set_thumbnail` is the authority; this repeats the check only
+/// because create/update reach it *after* the thread is written, so a late
+/// failure would need a compensating delete. A guard on ordering, not a second
+/// opinion — never give it its own size constant.
 fn validate_image_field(content_type: &str, data: &bytes::Bytes) -> Result<(), AppError> {
-    if !matches!(
-        content_type,
-        "image/jpeg" | "image/png" | "image/webp" | "image/gif"
-    ) {
-        return Err(AppError::UnprocessableEntity(
-            "Unsupported image type. Allowed: JPEG, PNG, WebP, GIF".to_string(),
-        ));
-    }
-    const MAX_SIZE: usize = 2 * 1024 * 1024;
-    if data.len() > MAX_SIZE {
-        return Err(AppError::UnprocessableEntity(
-            "Thumbnail exceeds 2 MB limit".to_string(),
-        ));
-    }
-    if !ferum_application::validators::validate_image_magic(data) {
-        return Err(AppError::UnprocessableEntity(
-            "File content does not match a supported image format (JPEG, PNG, WebP, GIF)"
-                .to_string(),
-        ));
-    }
-    Ok(())
+    validate_upload_image(content_type, data, MAX_THUMBNAIL_BYTES, ImageKind::THUMBNAIL)
 }
 
 // ─── Thread list / get ─────────────────────────────────────────────────────────
@@ -49,19 +37,21 @@ pub async fn list_feed(
     Extension(auth_user): Extension<Option<AuthUser>>,
     Query(q): Query<ThreadListQuery>,
 ) -> HandlerResult<impl IntoResponse> {
-    let page = q.page.unwrap_or(1).max(1);
-    let per_page = q.per_page.unwrap_or(20).clamp(1, 100);
+    let (page, per_page) = crate::utils::paginate(q.page, q.per_page, 20, state.thread.max_page_size().await)?;
 
-    let sort = ThreadSort::from_str(q.sort.as_deref().unwrap_or("latest"));
+    // No redirect here, unlike the HTML pages: an API client following a 301 is
+    // best case a wasted round trip and worst case a broken integration, and
+    // there is no search index to keep clean. Legacy spellings simply keep working.
+    let (sort, feed_filter, _legacy) = parse_feed_query(q.sort.as_deref(), q.filter.as_deref());
     let (threads, total) = if let Some(tag_slug) = &q.tag {
         state
             .thread
-            .list_by_tag(auth_user.as_ref(), tag_slug, sort, page, per_page)
+            .list_by_tag(auth_user.as_ref(), tag_slug, sort, feed_filter, page, per_page)
             .await?
     } else {
         state
             .thread
-            .list_feed(auth_user.as_ref(), sort, page, per_page)
+            .list_feed(auth_user.as_ref(), sort, feed_filter, page, per_page)
             .await?
     };
 
@@ -79,13 +69,12 @@ pub async fn list_threads(
     Query(q): Query<ThreadListQuery>,
     Path(category_slug): Path<String>,
 ) -> HandlerResult<impl IntoResponse> {
-    let page = q.page.unwrap_or(1).max(1);
-    let per_page = q.per_page.unwrap_or(20).clamp(1, 100);
+    let (page, per_page) = crate::utils::paginate(q.page, q.per_page, 20, state.thread.max_page_size().await)?;
 
-    let sort = ThreadSort::from_str(q.sort.as_deref().unwrap_or("latest"));
+    let (sort, feed_filter, _legacy) = parse_feed_query(q.sort.as_deref(), q.filter.as_deref());
     let (threads, total) = state
         .thread
-        .list_by_category(auth_user.as_ref(), &category_slug, sort, page, per_page)
+        .list_by_category(auth_user.as_ref(), &category_slug, sort, feed_filter, page, per_page)
         .await?;
 
     Ok(Json(PagedResponse::new(
@@ -121,6 +110,31 @@ pub async fn create_thread(
     let mut content_md: Option<String> = None;
     let mut thumbnail: Option<(bytes::Bytes, String)> = None;
     let mut tag_names: Vec<String> = Vec::new();
+    let mut product_id: Option<Uuid> = None;
+    // Structured rating — present only for product reviews, submitted in the same
+    // request so a review and its rating are created as one operation.
+    let mut overall: Option<i16> = None;
+    let mut durability: Option<i16> = None;
+    let mut materials: Option<i16> = None;
+    let mut comfort: Option<i16> = None;
+    let mut aesthetics: Option<i16> = None;
+    let mut value_for_money: Option<i16> = None;
+    let mut verified_purchase = false;
+
+    // Parse a multipart text field into an optional i16 score.
+    async fn score_field(field: axum::extract::multipart::Field<'_>) -> Result<Option<i16>, AppError> {
+        let s = field
+            .text()
+            .await
+            .map_err(|e| AppError::UnprocessableEntity(e.to_string()))?;
+        let s = s.trim();
+        if s.is_empty() {
+            return Ok(None);
+        }
+        s.parse::<i16>()
+            .map(Some)
+            .map_err(|_| AppError::UnprocessableEntity("Invalid rating value".to_string()))
+    }
 
     while let Some(field) = multipart
         .next_field()
@@ -177,32 +191,83 @@ pub async fn create_thread(
                 validate_image_field(&ct, &data)?;
                 thumbnail = Some((data, ct));
             }
+            Some("product_id") => {
+                let s = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::UnprocessableEntity(e.to_string()))?;
+                let s = s.trim();
+                if !s.is_empty() {
+                    product_id = Some(s.parse::<Uuid>().map_err(|_| {
+                        AppError::UnprocessableEntity("Invalid product_id".to_string())
+                    })?);
+                }
+            }
+            Some("overall") => overall = score_field(field).await?,
+            Some("durability") => durability = score_field(field).await?,
+            Some("materials") => materials = score_field(field).await?,
+            Some("comfort") => comfort = score_field(field).await?,
+            Some("aesthetics") => aesthetics = score_field(field).await?,
+            Some("value_for_money") => value_for_money = score_field(field).await?,
+            Some("verified_purchase") => {
+                let s = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::UnprocessableEntity(e.to_string()))?;
+                verified_purchase = matches!(s.trim(), "true" | "1" | "on");
+            }
             _ => {}
         }
     }
 
-    let category_id = category_id
-        .ok_or_else(|| AppError::UnprocessableEntity("category_id is required".to_string()))?;
+    // A product review always lands in the canonical Reviews category (resolved
+    // server-side) — the submitter never picks a forum category, and every
+    // product's reviews stay grouped together. Only plain threads need one.
+    let category_id = if product_id.is_some() {
+        state.category.ensure_reviews_category().await?.id
+    } else {
+        category_id
+            .ok_or_else(|| AppError::UnprocessableEntity("category_id is required".to_string()))?
+    };
     let title =
         title.ok_or_else(|| AppError::UnprocessableEntity("title is required".to_string()))?;
     let content_md = content_md
         .ok_or_else(|| AppError::UnprocessableEntity("content_md is required".to_string()))?;
 
-    if title.len() < 5 || title.len() > 255 {
-        return Err(
-            AppError::UnprocessableEntity("Title must be 5–255 characters".to_string()).into(),
-        );
-    }
-    if content_md.is_empty() {
-        return Err(AppError::UnprocessableEntity("Content is required".to_string()).into());
+    // Title length belongs to `ThreadUseCase::create`, which checks before any
+    // write — do NOT re-check it here. A copy once counted `title.len()` in
+    // bytes against character bounds, refusing Vietnamese titles the validator
+    // accepts.
+    //
+    // Content is different: `PostUseCase::create` sees it only after the thread
+    // row exists, so an empty body there would cost a compensating delete.
+    if content_md.trim().is_empty() {
+        return Err(AppError::invalid("post_content_empty").into());
     }
     if thumbnail.is_some() {
         PermissionChecker::can_upload(actor)?;
     }
 
+    // Enforce the review invariant up front (before any write): a product review
+    // must carry a valid overall score, and every provided score is 1–5. Failing
+    // here means nothing is created — no orphan thread to roll back.
+    if product_id.is_some() {
+        let o = overall.ok_or_else(|| {
+            AppError::UnprocessableEntity("A star rating is required for a product review.".into())
+        })?;
+        for s in [Some(o), durability, materials, comfort, aesthetics, value_for_money]
+            .into_iter()
+            .flatten()
+        {
+            if !(1..=5).contains(&s) {
+                return Err(AppError::UnprocessableEntity("Ratings must be between 1 and 5.".into()).into());
+            }
+        }
+    }
+
     let mut thread = state
         .thread
-        .create(actor, CreateThreadCmd { category_id, title, content_md: content_md.clone(), tag_names })
+        .create(actor, CreateThreadCmd { category_id, title, content_md: content_md.clone(), tag_names, product_id })
         .await?;
 
     let post = match state
@@ -220,16 +285,50 @@ pub async fn create_thread(
         Ok(p) => p,
         Err(e) => {
             // Compensate: mark the thread as deleted so it does not appear in feeds
-            // with zero posts. Best-effort — we still return the original error.
-            let _ = state.thread.soft_delete(actor, thread.id).await;
+            // with zero posts. The caller still gets the original error — but a
+            // compensation that itself fails leaves a live thread with no posts,
+            // and that has to be findable.
+            if let Err(rollback) = state.thread.soft_delete(actor, thread.id).await {
+                tracing::error!(
+                    thread_id = %thread.id, error = ?rollback,
+                    "could not roll back a thread whose opening post failed; it is live with zero posts"
+                );
+            }
             return Err(e.into());
         }
     };
 
+    // Same operation: attach the OP's structured rating. Pre-validated above, so a
+    // failure here is a rare DB error — roll the whole review back rather than
+    // leave a rated-review thread without its rating.
+    if let (Some(_), Some(o)) = (product_id, overall) {
+        let rating = ferum_domain::models::review_rating::NewReviewRating {
+            thread_id: thread.id,
+            overall: o,
+            durability,
+            materials,
+            comfort,
+            aesthetics,
+            value_for_money,
+            verified_purchase,
+        };
+        if let Err(e) = state.review.submit_rating(actor, thread.id, rating).await {
+            if let Err(rollback) = state.thread.soft_delete(actor, thread.id).await {
+                tracing::error!(
+                    thread_id = %thread.id, error = ?rollback,
+                    "could not roll back a review thread whose rating failed; it is live without one"
+                );
+            }
+            return Err(e.into());
+        }
+    }
+
     if let Some((data, content_type)) = thumbnail {
         let url = state
             .thread
-            .set_thumbnail(actor, thread.id, data, content_type)
+            // No crop: this arrives inside the compose form, which has no
+            // cropper. The dedicated /thumbnail endpoint is the one that does.
+            .set_thumbnail(actor, thread.id, data, content_type, None)
             .await?;
         thread.thumbnail_url = Some(url);
     }
@@ -253,10 +352,11 @@ pub async fn create_thread(
 pub async fn update_thread(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
-    Path(id): Path<Uuid>,
+    Path(slug): Path<String>,
     mut multipart: Multipart,
 ) -> HandlerResult<impl IntoResponse> {
     let actor = auth_user.require_auth()?;
+    let id = state.thread.id_for_slug(&slug).await?;
 
     let mut title: Option<String> = None;
     let mut content_md: Option<String> = None;
@@ -321,14 +421,8 @@ pub async fn update_thread(
         .into());
     }
 
-    if let Some(ref t) = title {
-        if t.len() < 5 || t.len() > 255 {
-            return Err(AppError::UnprocessableEntity(
-                "Title must be 5–255 characters".to_string(),
-            )
-            .into());
-        }
-    }
+    // No title-length check here either — `ThreadUseCase::update_title` owns it
+    // and counts characters, not bytes. See `create_thread`.
     if thumbnail.is_some() {
         PermissionChecker::can_upload(actor)?;
     }
@@ -353,7 +447,7 @@ pub async fn update_thread(
     if let Some((data, content_type)) = thumbnail {
         let url = state
             .thread
-            .set_thumbnail(actor, id, data, content_type)
+            .set_thumbnail(actor, id, data, content_type, None)
             .await?;
         thread.thumbnail_url = Some(url);
     }
@@ -376,11 +470,12 @@ pub async fn delete_thread(
 pub async fn pin_thread(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
-    Path(id): Path<Uuid>,
+    Path(slug): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> HandlerResult<impl IntoResponse> {
     let actor = auth_user.require_auth()?;
     let pin = body.get("pinned").and_then(|v| v.as_bool()).unwrap_or(true);
+    let id = state.thread.id_for_slug(&slug).await?;
     let thread = state.thread.pin(actor, id, pin).await?;
     Ok(Json(DataResponse::new(ThreadResponse::from(thread))))
 }
@@ -388,11 +483,12 @@ pub async fn pin_thread(
 pub async fn lock_thread(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
-    Path(id): Path<Uuid>,
+    Path(slug): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> HandlerResult<impl IntoResponse> {
     let actor = auth_user.require_auth()?;
     let lock = body.get("locked").and_then(|v| v.as_bool()).unwrap_or(true);
+    let id = state.thread.id_for_slug(&slug).await?;
     let thread = state.thread.lock(actor, id, lock).await?;
     Ok(Json(DataResponse::new(ThreadResponse::from(thread))))
 }
@@ -400,10 +496,11 @@ pub async fn lock_thread(
 pub async fn move_thread(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
-    Path(id): Path<Uuid>,
+    Path(slug): Path<String>,
     Json(body): Json<MoveThreadRequest>,
 ) -> HandlerResult<impl IntoResponse> {
     let actor = auth_user.require_auth()?;
+    let id = state.thread.id_for_slug(&slug).await?;
     let thread = state.thread.move_to(actor, id, body.category_id).await?;
     Ok(Json(DataResponse::new(ThreadResponse::from(thread))))
 }
@@ -411,68 +508,50 @@ pub async fn move_thread(
 pub async fn solve_thread(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
-    Path(id): Path<Uuid>,
+    Path(slug): Path<String>,
     Json(body): Json<MarkSolvedRequest>,
 ) -> HandlerResult<impl IntoResponse> {
     let actor = auth_user.require_auth()?;
+    let id = state.thread.id_for_slug(&slug).await?;
     let thread = state.thread.mark_solved(actor, id, body.best_answer_id).await?;
     Ok(Json(DataResponse::new(ThreadResponse::from(thread))))
 }
 
 // ─── Thumbnail ─────────────────────────────────────────────────────────────────
 
-/// POST /api/threads/:id/thumbnail — upload or replace a thread thumbnail.
+/// POST /api/threads/:slug/thumbnail — upload or replace a thread thumbnail.
 /// Accepts multipart/form-data with a single "file" field.
 pub async fn upload_thumbnail(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
-    Path(id): Path<Uuid>,
+    Path(slug): Path<String>,
     mut multipart: Multipart,
 ) -> HandlerResult<impl IntoResponse> {
     let actor = auth_user.require_auth()?;
+    let id = state.thread.id_for_slug(&slug).await?;
 
-    let mut file_bytes: Option<bytes::Bytes> = None;
-    let mut content_type = "application/octet-stream".to_string();
-
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| AppError::UnprocessableEntity(e.to_string()))?
-    {
-        if field.name() == Some("file") {
-            let ct = field
-                .content_type()
-                .unwrap_or("application/octet-stream")
-                .to_string();
-            let data = field
-                .bytes()
-                .await
-                .map_err(|e| AppError::UnprocessableEntity(e.to_string()))?;
-            validate_image_field(&ct, &data)?;
-            content_type = ct;
-            file_bytes = Some(data);
-            break;
-        }
-    }
-
-    let data = file_bytes
-        .ok_or_else(|| AppError::UnprocessableEntity("Missing file field".to_string()))?;
+    // No pre-check here: unlike create/update this endpoint's very next call is
+    // `set_thumbnail`, so the use case rejects a bad file before anything is
+    // written and a second copy of the rules would buy nothing.
+    let (data, content_type, crop) =
+        crate::utils::read_image_field_with_crop(&mut multipart, "file").await?;
     let url = state
         .thread
-        .set_thumbnail(actor, id, data, content_type)
+        .set_thumbnail(actor, id, data, content_type, crop)
         .await?;
     Ok(Json(
         serde_json::json!({ "data": { "thumbnail_url": url } }),
     ))
 }
 
-/// DELETE /api/threads/:id/thumbnail — remove the manually uploaded thumbnail.
+/// DELETE /api/threads/:slug/thumbnail — remove the manually uploaded thumbnail.
 pub async fn delete_thumbnail(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
-    Path(id): Path<Uuid>,
+    Path(slug): Path<String>,
 ) -> HandlerResult<impl IntoResponse> {
     let actor = auth_user.require_auth()?;
+    let id = state.thread.id_for_slug(&slug).await?;
     state.thread.remove_thumbnail(actor, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

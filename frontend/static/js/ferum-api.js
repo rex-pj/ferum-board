@@ -47,9 +47,46 @@
     return request(url, { method: 'DELETE' });
   }
 
+  // Verb chosen at runtime, for call sites that decide create-vs-update from
+  // state ("PATCH if editing, else POST"). Without it each such caller writes
+  // its own switch, which is what the catalogue screens did.
+  function send(method, url, body) {
+    switch (String(method).toUpperCase()) {
+      case 'POST':   return post(url, body);
+      case 'PUT':    return put(url, body);
+      case 'PATCH':  return patch(url, body);
+      case 'DELETE': return del(url);
+      default:       return get(url);
+    }
+  }
+
   // ── Domain services ──────────────────────────────────────────────────────
 
   window.FerumApi = {
+
+    // The verbs themselves, for endpoint families that have no domain group
+    // below — currently the admin catalogue screens (products, brands,
+    // materials, product-categories), which are ~25 CRUD endpoints used by two
+    // files and nothing else.
+    //
+    // They are exposed because the alternative was worse, not because the
+    // domain groups are optional. ferum-admin-products.js and
+    // ferum-product-manage.js each carried a private getJSON/sendJSON pair --
+    // sendJSON byte-identical between them -- and 15 bare fetch() calls, which
+    // made the promise at the top of this file ("all fetch() calls go through
+    // request()") false. Routing them here restores it without inventing 25
+    // named methods that would each be called once.
+    //
+    // Prefer a domain group for anything a second surface starts using.
+    http: {
+      get: get,
+      post: post,
+      postForm: postForm,
+      put: put,
+      patch: patch,
+      del: del,
+      send: send,
+    },
 
     auth: {
       login: function (email, password) {
@@ -72,39 +109,42 @@
       },
     },
 
+    // Threads are addressed by SLUG on every /api/threads/* route — the same
+    // identifier the reader sees in /forum/t/{slug}. It used to be slug on some
+    // verbs and UUID on others, on the same paths.
     threads: {
       create: function (formData) {
         return postForm('/api/threads', formData);
       },
-      update: function (id, formData) {
-        return request('/api/threads/' + id, { method: 'PATCH', body: formData });
+      update: function (slug, formData) {
+        return request('/api/threads/' + slug, { method: 'PATCH', body: formData });
       },
-      delete: function (id) {
-        return del('/api/threads/' + id);
+      delete: function (slug) {
+        return del('/api/threads/' + slug);
       },
-      pin: function (id, pinned) {
-        return patch('/api/threads/' + id + '/pin', { pinned: pinned });
+      pin: function (slug, pinned) {
+        return patch('/api/threads/' + slug + '/pin', { pinned: pinned });
       },
-      lock: function (id, locked) {
-        return patch('/api/threads/' + id + '/lock', { locked: locked });
+      lock: function (slug, locked) {
+        return patch('/api/threads/' + slug + '/lock', { locked: locked });
       },
-      move: function (id, categoryId) {
-        return patch('/api/threads/' + id + '/move', { category_id: categoryId });
+      move: function (slug, categoryId) {
+        return patch('/api/threads/' + slug + '/move', { category_id: categoryId });
       },
-      solve: function (id, bestAnswerId) {
-        return patch('/api/threads/' + id + '/solve', { best_answer_id: bestAnswerId });
+      solve: function (slug, bestAnswerId) {
+        return patch('/api/threads/' + slug + '/solve', { best_answer_id: bestAnswerId });
       },
-      uploadThumbnail: function (id, formData) {
-        return postForm('/api/threads/' + id + '/thumbnail', formData);
+      uploadThumbnail: function (slug, formData) {
+        return postForm('/api/threads/' + slug + '/thumbnail', formData);
       },
-      deleteThumbnail: function (id) {
-        return del('/api/threads/' + id + '/thumbnail');
+      deleteThumbnail: function (slug) {
+        return del('/api/threads/' + slug + '/thumbnail');
       },
     },
 
     posts: {
-      create: function (threadId, contentMd) {
-        return post('/api/threads/' + threadId + '/posts', { content_md: contentMd });
+      create: function (threadSlug, contentMd) {
+        return post('/api/threads/' + threadSlug + '/posts', { content_md: contentMd });
       },
       update: function (id, contentMd) {
         return patch('/api/posts/' + id, { content_md: contentMd });
@@ -191,6 +231,9 @@
     },
 
     admin: {
+      getConfig: function () {
+        return get('/api/admin/config');
+      },
       saveConfig: function (body) {
         return put('/api/admin/config', body);
       },
@@ -199,6 +242,11 @@
       },
       removeBranding: function (type) {
         return del('/api/admin/config/' + type);
+      },
+      // No body: the recipient is always the acting admin's own address, decided
+      // server-side so this cannot be turned into an open relay.
+      testEmail: function () {
+        return post('/api/admin/email/test', {});
       },
       getWebhooks: function () {
         return get('/api/admin/webhooks');
@@ -251,8 +299,8 @@
       revokeRole: function (userId, roleId) {
         return del('/api/admin/users/' + userId + '/roles/' + roleId);
       },
-      lookupUsers: function (q) {
-        return get('/api/admin/lookups/users?q=' + encodeURIComponent(q) + '&per_page=5');
+      listModerators: function (categoryId) {
+        return get('/api/admin/categories/' + categoryId + '/moderators');
       },
       assignModerator: function (categoryId, userId) {
         return post('/api/admin/categories/' + categoryId + '/moderators', { user_id: userId });
@@ -305,16 +353,29 @@
   // ── Shared Alpine.js data factory — tag chip input ─────────────────────
   // Exposed globally so Alpine can resolve it via x-data="tagChipInput()"
   // and x-data="tagChipInput([...existing tags...])"
+  //
+  // The one implementation. The compose and edit pages each carried their own
+  // near-identical copy that shadowed this one at load time — which is the only
+  // reason the wrong limit here was not reaching users, and would have stopped
+  // being true the moment a third page used the shared factory as intended.
+  //
+  // MAX_TAGS must match `MAX_TAGS_PER_THREAD` in the backend's constants.rs.
+  // This said 10 while the server takes the first 5 and drops the rest without
+  // a word, so a user could add ten tags, watch them all appear as chips, save,
+  // and find five of them gone with nothing having reported a problem.
+  var MAX_TAGS = 5;
+
   window.tagChipInput = function (initialTags) {
     var seedNames = (initialTags || []).map(function (t) {
       return typeof t === 'string' ? t : (t.name || t);
     });
     return {
       tags: seedNames,
+      maxTags: MAX_TAGS,
       current: '',
       add: function () {
         var t = this.current.trim().replace(/,+$/, '');
-        if (t && !this.tags.includes(t) && this.tags.length < 10) this.tags.push(t);
+        if (t && !this.tags.includes(t) && this.tags.length < MAX_TAGS) this.tags.push(t);
         this.current = '';
       },
       checkComma: function (e) {

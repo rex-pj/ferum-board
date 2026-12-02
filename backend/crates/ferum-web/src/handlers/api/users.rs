@@ -38,8 +38,7 @@ pub async fn list_user_threads(
         .await?
         .ok_or(AppError::NotFound)?;
 
-    let page = q.page.unwrap_or(1).max(1);
-    let per_page = q.per_page.unwrap_or(20).clamp(1, 100);
+    let (page, per_page) = crate::utils::paginate(q.page, q.per_page, 20, state.thread.max_page_size().await)?;
 
     let (threads, total) = state
         .thread
@@ -56,6 +55,7 @@ pub async fn list_user_threads(
 
 pub async fn list_user_posts(
     State(state): State<AppState>,
+    Extension(auth_user): Extension<Option<AuthUser>>,
     Path(username): Path<String>,
     Query(q): Query<ThreadListQuery>,
 ) -> HandlerResult<impl IntoResponse> {
@@ -66,10 +66,12 @@ pub async fn list_user_posts(
         .await?
         .ok_or(AppError::NotFound)?;
 
-    let page = q.page.unwrap_or(1).max(1);
-    let per_page = q.per_page.unwrap_or(20).min(50);
+    let (page, per_page) = crate::utils::paginate(q.page, q.per_page, 20, ferum_application::constants::MAX_LIST_PAGE_SIZE)?;
 
-    let (posts, total) = state.post.list_by_author(user.id, page, per_page).await?;
+    let (posts, total) = state
+        .post
+        .list_by_author(auth_user.as_ref(), user.id, page, per_page)
+        .await?;
 
     Ok(Json(PagedResponse::new(
         posts.into_iter().map(PostResponse::from).collect(),

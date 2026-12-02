@@ -3,7 +3,7 @@ use axum::response::IntoResponse;
 use axum::Extension;
 use tera::Context;
 
-use super::super::{parse_date_from, parse_date_to, parse_opt_uuid, render_admin, require_admin, site_ctx, PageQuery};
+use super::super::{parse_date_from, parse_date_to, parse_opt_uuid, render_admin, reporting_tz_of, require_admin, site_ctx, PageQuery};
 use crate::app_state::AppState;
 use crate::handlers::pages::{PageError, require_page_auth};
 use crate::middleware::AuthUser;
@@ -14,12 +14,13 @@ use ferum_domain::models::report::ReportStatus;
 pub async fn reports(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
+    Extension(req_locale): Extension<crate::middleware::locale::RequestLocale>,
     Query(q): Query<PageQuery>,
 ) -> Result<impl IntoResponse, PageError> {
     let auth_user = require_page_auth(auth_user)?;
     require_admin(&auth_user)?;
 
-    let page = q.page.unwrap_or(1).max(1);
+    let page = crate::utils::page_number(q.page).map_err(|_| PageError::NotFound)?;
     let per_page = 20u64;
     let filter = q.status.clone().unwrap_or_default();
     let search = q.q.clone().unwrap_or_default();
@@ -55,8 +56,11 @@ pub async fn reports(
         .collect();
 
     let mut ctx = Context::new();
-    ctx.insert("site", &site_ctx(&state).await);
-    ctx.insert("current_user", &CurrentUserCtx::from(&auth_user));
+    ctx.insert("site", &site_ctx(&state, &req_locale.locale).await);
+    ctx.insert(
+        "current_user",
+        &crate::handlers::pages::with_viewer_timezone(&state, &auth_user, CurrentUserCtx::from(&auth_user)).await,
+    );
     ctx.insert("reports", &reports);
     ctx.insert("pagination", &PaginationCtx::simple(page, per_page, total));
     ctx.insert("filter", &filter);
@@ -65,19 +69,20 @@ pub async fn reports(
     ctx.insert("count_resolved",  &counts.resolved);
     ctx.insert("count_dismissed", &counts.dismissed);
 
-    render_admin(&state, "admin/moderation/reports.html", &ctx).await
+    render_admin(&state, &req_locale, "admin/moderation/reports.html", ctx).await
 }
 
 #[tracing::instrument(skip_all, fields(page = q.page, q = q.q.as_deref()))]
 pub async fn audit_log(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
+    Extension(req_locale): Extension<crate::middleware::locale::RequestLocale>,
     Query(q): Query<PageQuery>,
 ) -> Result<impl IntoResponse, PageError> {
     let auth_user = require_page_auth(auth_user)?;
     require_admin(&auth_user)?;
 
-    let page = q.page.unwrap_or(1).max(1);
+    let page = crate::utils::page_number(q.page).map_err(|_| PageError::NotFound)?;
     let per_page = 50u64;
     let action_query = q.q.clone().unwrap_or_default();
     let actor_id_filter = q.actor_id.clone().unwrap_or_default();
@@ -86,6 +91,9 @@ pub async fn audit_log(
     let date_to = q.date_to.clone().unwrap_or_default();
 
     let actor_uuid = parse_opt_uuid(q.actor_id.as_deref());
+    // The picked dates mean days in the site's reporting zone, so this filter
+    // and the dashboard chart agree on where a day starts.
+    let tz = reporting_tz_of(&state).await;
 
     let (logs, total) = state
         .admin
@@ -94,8 +102,8 @@ pub async fn audit_log(
             actor_uuid,
             if target_type_filter.is_empty() { None } else { Some(target_type_filter.as_str()) },
             if action_query.is_empty() { None } else { Some(action_query.as_str()) },
-            parse_date_from(q.date_from.as_deref()),
-            parse_date_to(q.date_to.as_deref()),
+            parse_date_from(q.date_from.as_deref(), tz),
+            parse_date_to(q.date_to.as_deref(), tz),
             page,
             per_page,
         )
@@ -112,62 +120,141 @@ pub async fn audit_log(
         None => String::new(),
     };
 
-    // Batch-fetch actor usernames for unique actor_ids in this page.
-    let mut actor_names: std::collections::HashMap<uuid::Uuid, String> =
-        std::collections::HashMap::new();
-    for log in &logs {
-        if let Some(aid) = log.actor_id {
-            if !actor_names.contains_key(&aid) {
-                if let Ok(Some(u)) = state.user_repo.find_by_id(aid).await {
-                    actor_names.insert(aid, u.username);
+    // ── Resolve actor and target labels in a fixed number of queries ─────────
+    //
+    // This used to be a `find_by_id` inside a loop over `logs`, per actor and
+    // again per target — with the `"post"` arm doing two chained lookups of its
+    // own. A page of 50 entries could issue over a hundred round-trips, under a
+    // comment that said "Batch-fetch". It now costs four queries plus one for
+    // posts, regardless of page size, using the `find_many_by_ids` methods the
+    // repositories already expose.
+
+    // Gather every id this page needs, deduplicated, before asking for anything.
+    let mut actor_ids: Vec<uuid::Uuid> = Vec::new();
+    let mut user_target_ids: Vec<uuid::Uuid> = Vec::new();
+    let mut thread_target_ids: Vec<uuid::Uuid> = Vec::new();
+    let mut post_target_ids: Vec<uuid::Uuid> = Vec::new();
+    let mut category_target_ids: Vec<uuid::Uuid> = Vec::new();
+    {
+        let mut seen_actors = std::collections::HashSet::new();
+        let mut seen_targets = std::collections::HashSet::new();
+        for log in &logs {
+            if let Some(aid) = log.actor_id {
+                if seen_actors.insert(aid) {
+                    actor_ids.push(aid);
                 }
+            }
+            if !seen_targets.insert((log.target_type.as_str(), log.target_id)) {
+                continue;
+            }
+            match log.target_type.as_str() {
+                "user" => user_target_ids.push(log.target_id),
+                "thread" => thread_target_ids.push(log.target_id),
+                "post" => post_target_ids.push(log.target_id),
+                "category" => category_target_ids.push(log.target_id),
+                _ => {}
             }
         }
     }
 
-    // Batch-fetch target labels and URLs by target_type.
-    let mut target_user_names: std::collections::HashMap<uuid::Uuid, String> =
-        std::collections::HashMap::new();
+    // An actor is a user, so both user lookups are one query. Categories come
+    // from `list_all` — the set is small (two levels, bounded by what an admin
+    // creates) and it is the same read the nav already performs, so a targeted
+    // query would buy nothing.
+    let (actors_and_targets, threads, posts, categories) = tokio::join!(
+        async {
+            let ids: Vec<uuid::Uuid> = actor_ids
+                .iter()
+                .chain(user_target_ids.iter())
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+                .into_iter()
+                .collect();
+            if ids.is_empty() {
+                return Vec::new();
+            }
+            state.user_repo.find_many_by_ids(&ids).await.unwrap_or_default()
+        },
+        async {
+            if thread_target_ids.is_empty() {
+                return Vec::new();
+            }
+            state
+                .thread
+                .threads
+                .find_many_by_ids(&thread_target_ids)
+                .await
+                .unwrap_or_default()
+        },
+        async {
+            if post_target_ids.is_empty() {
+                return Vec::new();
+            }
+            state
+                .moderation
+                .posts
+                .find_many_by_ids(&post_target_ids)
+                .await
+                .unwrap_or_default()
+        },
+        async {
+            if category_target_ids.is_empty() {
+                return Vec::new();
+            }
+            state.category.categories.list_all().await.unwrap_or_default()
+        },
+    );
+
+    let users_by_id: std::collections::HashMap<uuid::Uuid, String> = actors_and_targets
+        .into_iter()
+        .map(|u| (u.id, u.username))
+        .collect();
+
+    // A `"post"` entry is labelled with the thread that contains it, so the
+    // posts resolved above name a second round of threads to fetch. One extra
+    // query, not one per post.
     let mut target_thread_info: std::collections::HashMap<uuid::Uuid, (String, String)> =
         std::collections::HashMap::new(); // id → (title, slug)
-    let mut target_category_info: std::collections::HashMap<uuid::Uuid, (String, String)> =
-        std::collections::HashMap::new(); // id → (name, slug)
-
-    for log in &logs {
-        match log.target_type.as_str() {
-            "user" => {
-                if !target_user_names.contains_key(&log.target_id) {
-                    if let Ok(Some(u)) = state.user_repo.find_by_id(log.target_id).await {
-                        target_user_names.insert(log.target_id, u.username);
-                    }
-                }
+    for t in threads {
+        target_thread_info.insert(t.id, (t.title, t.slug));
+    }
+    if !posts.is_empty() {
+        let parent_ids: Vec<uuid::Uuid> = posts
+            .iter()
+            .map(|p| p.thread_id)
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        let parents: std::collections::HashMap<uuid::Uuid, (String, String)> = state
+            .thread
+            .threads
+            .find_many_by_ids(&parent_ids)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| (t.id, (t.title, t.slug)))
+            .collect();
+        // Key by the POST's id: the render below looks the entry up by
+        // `l.target_id`, which for a post entry is the post, not its thread.
+        for p in &posts {
+            if let Some(info) = parents.get(&p.thread_id) {
+                target_thread_info.insert(p.id, info.clone());
             }
-            "thread" => {
-                if !target_thread_info.contains_key(&log.target_id) {
-                    if let Ok(Some(t)) = state.thread.threads.find_by_id(log.target_id).await {
-                        target_thread_info.insert(log.target_id, (t.title, t.slug));
-                    }
-                }
-            }
-            "post" => {
-                if !target_thread_info.contains_key(&log.target_id) {
-                    if let Ok(Some(p)) = state.moderation.posts.find_by_id(log.target_id).await {
-                        if let Ok(Some(t)) = state.thread.threads.find_by_id(p.thread_id).await {
-                            target_thread_info.insert(log.target_id, (t.title, t.slug));
-                        }
-                    }
-                }
-            }
-            "category" => {
-                if !target_category_info.contains_key(&log.target_id) {
-                    if let Ok(Some(c)) = state.category.categories.find_by_id(log.target_id).await {
-                        target_category_info.insert(log.target_id, (c.name, c.slug));
-                    }
-                }
-            }
-            _ => {}
         }
     }
+
+    let wanted_categories: std::collections::HashSet<uuid::Uuid> =
+        category_target_ids.into_iter().collect();
+    let target_category_info: std::collections::HashMap<uuid::Uuid, (String, String)> = categories
+        .into_iter()
+        .filter(|c| wanted_categories.contains(&c.id))
+        .map(|c| (c.id, (c.name, c.slug)))
+        .collect();
+
+    // Actors and user targets share one map — both are usernames keyed by user
+    // id, and splitting them only ever meant fetching the same row twice.
+    let actor_names = &users_by_id;
+    let target_user_names = &users_by_id;
 
     let entries: Vec<AuditLogCtx> = logs
         .into_iter()
@@ -202,7 +289,7 @@ pub async fn audit_log(
                     }
                 }
                 "report" => {
-                    let short = &l.target_id.to_string()[..8];
+                    let short = crate::utils::short_id(&l.target_id);
                     (Some(format!("#{}", short)), None)
                 }
                 _ => (None, None),
@@ -223,8 +310,11 @@ pub async fn audit_log(
         .collect();
 
     let mut ctx = Context::new();
-    ctx.insert("site", &site_ctx(&state).await);
-    ctx.insert("current_user", &CurrentUserCtx::from(&auth_user));
+    ctx.insert("site", &site_ctx(&state, &req_locale.locale).await);
+    ctx.insert(
+        "current_user",
+        &crate::handlers::pages::with_viewer_timezone(&state, &auth_user, CurrentUserCtx::from(&auth_user)).await,
+    );
     ctx.insert("entries", &entries);
     ctx.insert("pagination", &PaginationCtx::simple(page, per_page, total));
     ctx.insert("search_query", &action_query);
@@ -234,5 +324,5 @@ pub async fn audit_log(
     ctx.insert("date_from_filter", &date_from);
     ctx.insert("date_to_filter", &date_to);
 
-    render_admin(&state, "admin/moderation/audit_log.html", &ctx).await
+    render_admin(&state, &req_locale, "admin/moderation/audit_log.html", ctx).await
 }

@@ -2,13 +2,14 @@
 
 <script lang="ts">
   import { getBookmarkStatus, toggleBookmark } from "./lib/bookmarks";
+  import { t } from "./lib/i18n";
 
   let {
-    "thread-id": threadId = "",
+    "thread-slug": threadSlug = "",
     bookmarked = "false",
     "user-id": userId = "",
   } = $props<{
-    "thread-id"?: string;
+    "thread-slug"?: string;
     bookmarked?: string;
     "user-id"?: string;
   }>();
@@ -17,8 +18,8 @@
   let loading = $state(false);
 
   $effect(() => {
-    if (!threadId || !userId) return;
-    getBookmarkStatus(threadId).then((status) => {
+    if (!threadSlug || !userId) return;
+    getBookmarkStatus(threadSlug).then((status) => {
       if (status != null) isBookmarked = status;
     });
   });
@@ -29,7 +30,7 @@
       return;
     }
     loading = true;
-    const ok = await toggleBookmark(threadId, isBookmarked);
+    const ok = await toggleBookmark(threadSlug, isBookmarked);
     if (ok) {
       isBookmarked = !isBookmarked;
     }
@@ -41,13 +42,13 @@
   class="bookmark-btn {isBookmarked ? 'active' : ''}"
   onclick={toggle}
   disabled={loading}
-  title={isBookmarked ? "Remove bookmark" : "Bookmark this thread"}
+  title={isBookmarked ? t("js-remove-bookmark") : t("js-bookmark-this-thread")}
 >
   <i
     class={isBookmarked ? "fa-solid fa-bookmark" : "fa-regular fa-bookmark"}
     aria-hidden="true"
   ></i>
-  <span class="label">{isBookmarked ? "Bookmarked" : "Bookmark"}</span>
+  <span class="label">{isBookmarked ? t("js-bookmarked") : t("js-bookmark")}</span>
 </button>
 
 <style>

@@ -15,6 +15,16 @@ pub(crate) async fn build_pinned_client(url: &str) -> Result<reqwest::Client, St
     let addrs = resolve_and_validate(url).await?;
     reqwest::Client::builder()
         .resolve_to_addrs(&host, &addrs)
+        // Redirects are refused outright. `resolve_to_addrs` pins ONLY `host`;
+        // a redirect hop to any other host is resolved by reqwest normally,
+        // with no validation at all — which would hand back the exact
+        // DNS-rebinding/private-range bypass this module exists to close. A
+        // 302 to http://169.254.169.254/ is the canonical attack. Following
+        // redirects safely would mean re-running `resolve_and_validate` per
+        // hop; until a caller genuinely needs that, refusing is the honest
+        // default. The redirect response itself is still returned to the
+        // caller as a normal 3xx, so a caller that wants to inspect it can.
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))
@@ -59,9 +69,35 @@ pub(crate) async fn resolve_and_validate(url: &str) -> Result<Vec<std::net::Sock
 /// a private address. Kept public: exercised directly by the infra test suite.
 pub use ferum_domain::net::is_private_ip;
 
-/// Concrete [`HostResolver`] backed by the tokio resolver. Used only for the
+/// Shortens a third-party error body for a log line — the body says why a call
+/// was rejected, but Google's XML and Resend's JSON do not belong in full.
+///
+/// Here rather than beside its first caller because that one is behind
+/// `--features gcs` and the mail adapters are unconditional.
+///
+/// Cuts on a `char` boundary, so a multi-byte body cannot panic.
+///
+/// `MAX` is a byte budget, but the cut is chosen character by character — the
+/// only way a byte index into a `str` is safe without a proof at the call site.
+pub(crate) fn truncate_for_log(body: &str) -> String {
+    const MAX: usize = 512;
+    if body.len() <= MAX {
+        return body.to_string();
+    }
+    let mut out = String::with_capacity(MAX + '…'.len_utf8());
+    for c in body.chars() {
+        if out.len() + c.len_utf8() > MAX {
+            break;
+        }
+        out.push(c);
+    }
+    out.push('…');
+    out
+}
+
+/// Concrete `HostResolver` backed by the tokio resolver. Used only for the
 /// advisory admin-facing webhook check; connect-time safety lives in
-/// [`build_pinned_client`].
+/// `build_pinned_client`.
 pub struct TokioHostResolver;
 
 #[async_trait::async_trait]

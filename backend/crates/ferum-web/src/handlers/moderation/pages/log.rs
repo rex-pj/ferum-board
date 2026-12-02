@@ -5,7 +5,7 @@ use tera::Context;
 use uuid::Uuid;
 
 use crate::app_state::AppState;
-use crate::handlers::admin::{parse_date_from, parse_date_to, parse_opt_uuid, render_admin, site_ctx};
+use crate::handlers::admin::{parse_date_from, parse_date_to, parse_opt_uuid, render_admin, reporting_tz_of, site_ctx};
 use crate::handlers::pages::{PageError, require_page_auth};
 use crate::middleware::AuthUser;
 use crate::view_models::page_context::{AuditLogCtx, CurrentUserCtx, PaginationCtx};
@@ -15,12 +15,13 @@ use super::super::{require_moderator, ModPageQuery};
 pub async fn log(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
+    Extension(req_locale): Extension<crate::middleware::locale::RequestLocale>,
     Query(q): Query<ModPageQuery>,
 ) -> Result<impl IntoResponse, PageError> {
     let auth_user = require_page_auth(auth_user)?;
     require_moderator(&auth_user)?;
 
-    let page = q.page.unwrap_or(1).max(1);
+    let page = crate::utils::page_number(q.page).map_err(|_| PageError::NotFound)?;
     let per_page = 30u64;
 
     // `list_audit_log` pins a non-admin's view to their own entries, so an actor
@@ -39,6 +40,9 @@ pub async fn log(
     let target_param  = if target_filter.is_empty() { None } else { Some(target_filter.as_str()) };
     let action_param  = if action_query.is_empty()  { None } else { Some(action_query.as_str()) };
 
+    // Picked dates mean days in the site's reporting zone, not UTC.
+    let tz = reporting_tz_of(&state).await;
+
     let (logs, total) = state
         .moderation
         .list_audit_log(
@@ -46,8 +50,8 @@ pub async fn log(
             actor_uuid,
             target_param,
             action_param,
-            parse_date_from(q.date_from.as_deref()),
-            parse_date_to(q.date_to.as_deref()),
+            parse_date_from(q.date_from.as_deref(), tz),
+            parse_date_to(q.date_to.as_deref(), tz),
             page,
             per_page,
         )
@@ -57,9 +61,9 @@ pub async fn log(
     let mut actor_names: HashMap<Uuid, String> = HashMap::new();
     for log in &logs {
         if let Some(aid) = log.actor_id {
-            if !actor_names.contains_key(&aid) {
+            if let std::collections::hash_map::Entry::Vacant(e) = actor_names.entry(aid) {
                 if let Ok(Some(u)) = state.user_repo.find_by_id(aid).await {
-                    actor_names.insert(aid, u.username);
+                    e.insert(u.username);
                 }
             }
         }
@@ -73,32 +77,32 @@ pub async fn log(
     for log in &logs {
         match log.target_type.as_str() {
             "user" => {
-                if !target_user_names.contains_key(&log.target_id) {
+                if let std::collections::hash_map::Entry::Vacant(e) = target_user_names.entry(log.target_id) {
                     if let Ok(Some(u)) = state.user_repo.find_by_id(log.target_id).await {
-                        target_user_names.insert(log.target_id, u.username);
+                        e.insert(u.username);
                     }
                 }
             }
             "thread" => {
-                if !target_thread_info.contains_key(&log.target_id) {
+                if let std::collections::hash_map::Entry::Vacant(e) = target_thread_info.entry(log.target_id) {
                     if let Ok(Some(t)) = state.thread.threads.find_by_id(log.target_id).await {
-                        target_thread_info.insert(log.target_id, (t.title, t.slug));
+                        e.insert((t.title, t.slug));
                     }
                 }
             }
             "post" => {
-                if !target_thread_info.contains_key(&log.target_id) {
+                if let std::collections::hash_map::Entry::Vacant(e) = target_thread_info.entry(log.target_id) {
                     if let Ok(Some(p)) = state.moderation.posts.find_by_id(log.target_id).await {
                         if let Ok(Some(t)) = state.thread.threads.find_by_id(p.thread_id).await {
-                            target_thread_info.insert(log.target_id, (t.title, t.slug));
+                            e.insert((t.title, t.slug));
                         }
                     }
                 }
             }
             "category" => {
-                if !target_category_info.contains_key(&log.target_id) {
+                if let std::collections::hash_map::Entry::Vacant(e) = target_category_info.entry(log.target_id) {
                     if let Ok(Some(c)) = state.category.categories.find_by_id(log.target_id).await {
-                        target_category_info.insert(log.target_id, (c.name, c.slug));
+                        e.insert((c.name, c.slug));
                     }
                 }
             }
@@ -144,7 +148,7 @@ pub async fn log(
                     }
                 }
                 "report" => {
-                    let short = &l.target_id.to_string()[..8];
+                    let short = crate::utils::short_id(&l.target_id);
                     (Some(format!("#{}", short)), None)
                 }
                 _ => (None, None),
@@ -165,8 +169,11 @@ pub async fn log(
         .collect();
 
     let mut ctx = Context::new();
-    ctx.insert("site", &site_ctx(&state).await);
-    ctx.insert("current_user", &CurrentUserCtx::from(&auth_user));
+    ctx.insert("site", &site_ctx(&state, &req_locale.locale).await);
+    ctx.insert(
+        "current_user",
+        &crate::handlers::pages::with_viewer_timezone(&state, &auth_user, CurrentUserCtx::from(&auth_user)).await,
+    );
     ctx.insert("entries", &entries);
     ctx.insert("pagination", &PaginationCtx::simple(page, per_page, total));
     ctx.insert("search_query", &action_query);
@@ -177,5 +184,5 @@ pub async fn log(
     ctx.insert("date_from_filter", &date_from_str);
     ctx.insert("date_to_filter", &date_to_str);
 
-    render_admin(&state, "mod/log.html", &ctx).await
+    render_admin(&state, &req_locale, "mod/log.html", ctx).await
 }

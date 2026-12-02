@@ -1,21 +1,16 @@
-/// SRP: all cross-cutting observability helpers live here.
-/// Business logic never imports `std::time::Instant` or formats log strings directly.
-///
-/// DIP: every helper depends on the `tracing` abstraction.
-/// The concrete subscriber (stdout / JSON / OTLP) is wired once in `main::init_tracing` —
-/// no code change needed here when the destination changes.
+//! SRP: all cross-cutting observability helpers live here.
+//! Business logic never imports `std::time::Instant` or formats log strings directly.
+//!
+//! DIP: every helper depends on the `tracing` abstraction.
+//! The concrete subscriber (stdout / JSON / OTLP) is wired once in `main::init_tracing` —
+//! no code change needed here when the destination changes.
 
-/// RAII guard that emits a `tracing::debug!` event with the elapsed time when dropped.
-///
-/// OCP: callers add timing without touching their own logic — just wrap the scope.
-/// New call sites adopt this type without modifying it.
+/// RAII guard logging elapsed time at `debug!` when dropped.
 ///
 /// # Example
 /// ```rust
 /// use ferum_web::telemetry::Latency;
 /// let _lat = Latency::start("site_ctx");
-/// // ... synchronous work ...
-/// // elapsed is logged when `_lat` goes out of scope
 /// ```
 pub struct Latency {
     op: &'static str,

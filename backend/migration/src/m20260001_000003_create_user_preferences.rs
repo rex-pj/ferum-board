@@ -19,6 +19,8 @@ pub enum UserPreferences {
     Layout,
     EmailNotifications,
     UpdatedAt,
+    Locale,
+    Timezone,
 }
 
 #[async_trait::async_trait]
@@ -64,6 +66,20 @@ impl MigrationTrait for Migration {
                             .timestamp_with_time_zone()
                             .null(),
                     )
+                    // Nullable rather than NOT NULL DEFAULT 'en': NULL means
+                    // "this user has never chosen", which is genuinely different
+                    // from "this user chose English". Only the former should
+                    // follow the site default when an admin changes it, or fall
+                    // through to Accept-Language negotiation.
+                    .col(ColumnDef::new(UserPreferences::Locale).string().null())
+                    // Display timezone, IANA name. NULL means "follow the
+                    // device", which keeps tracking it as the user travels —
+                    // storing their current zone would pin them to it.
+                    //
+                    // Timestamps render in UTC and localise in the browser, so
+                    // this is only for what the browser cannot serve: a device
+                    // set wrong, or someone wanting the community's zone.
+                    .col(ColumnDef::new(UserPreferences::Timezone).text().null())
                     .foreign_key(
                         ForeignKey::create()
                             .name("fk_user_preferences_user_id")

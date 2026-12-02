@@ -1,5 +1,13 @@
+//! Plugin dispatch table: resolves a hook or RPC name to the active plugins
+//! that registered it, and runs them.
+//!
+//! `before_*` hooks FAIL OPEN — a timeout, panic or open circuit lets the
+//! request through, because a broken plugin must not take the forum down.
+//! `dispatch_rpc` is the deliberate exception and returns a real error.
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
 #[cfg(feature = "script_plugins")]
 use std::time::Duration;
 
@@ -7,6 +15,7 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use super::circuit_breaker::CircuitBreaker;
+use super::poison::LockUnpoisoned;
 use ferum_application::ports::{
     CacheService, HookContext, HookDecision, PluginHookRuntime, PluginLifecycle, PluginRpcRuntime,
     PluginUiRuntime, UiSlotEntry,
@@ -35,7 +44,7 @@ struct HookEntry {
 /// Maintains an in-memory dispatch table and per-plugin Script runtimes.
 pub struct PluginRegistry {
     plugin_repo: Arc<dyn PluginRepository>,
-    /// hook_name → ordered Vec<HookEntry> (by priority ASC)
+    /// hook_name → ordered `Vec<HookEntry>` (by priority ASC)
     dispatch_table: Mutex<HashMap<String, Vec<HookEntry>>>,
     circuit_threshold: u32,
     /// Max ms allowed for a before-hook (enforced for Tier 2 Script plugins)
@@ -55,6 +64,12 @@ pub struct PluginRegistry {
     /// Scoped Postgres access to each plugin's own `plugin_{slug}` schema
     #[cfg(feature = "script_plugins")]
     db_gateway: Arc<dyn PluginDbGateway>,
+    /// One buffered log writer for every plugin in the process.
+    ///
+    /// Shared rather than per-plugin on purpose: the resource being rationed is
+    /// the connection pool, so ten active plugins must still cost one writer.
+    #[cfg(feature = "script_plugins")]
+    log_sink: crate::plugins::log_sink::PluginLogSink,
     /// Tier 2 — one JS runtime per active Script plugin
     #[cfg(feature = "script_plugins")]
     script_runtimes: dashmap::DashMap<Uuid, Arc<ScriptPluginRuntime>>,
@@ -76,6 +91,8 @@ impl PluginRegistry {
         let _ = (cache, plugin_storage, user_repo, notification_repo, db_gateway, hook_timeout_ms);
 
         Self {
+            #[cfg(feature = "script_plugins")]
+            log_sink: crate::plugins::log_sink::PluginLogSink::start(plugin_repo.clone()),
             plugin_repo,
             dispatch_table: Mutex::new(HashMap::new()),
             circuit_threshold,
@@ -139,7 +156,7 @@ impl PluginRegistry {
             }
         }
 
-        *self.dispatch_table.lock().unwrap() = table;
+        *self.dispatch_table.lock_unpoisoned() = table;
         tracing::info!("Plugin registry loaded from DB");
         Ok(())
     }
@@ -202,7 +219,7 @@ impl PluginRegistry {
             bundle_js,
             plugin.id,
             plugin.config.clone(),
-            self.plugin_repo.clone(),
+            self.log_sink.clone(),
             self.cache.clone(),
             self.plugin_storage.clone(),
             self.user_repo.clone(),
@@ -227,7 +244,7 @@ impl PluginHookRuntime for PluginRegistry {
         // Snapshot entries without holding the lock across await points.
         // hook_id is stored in HookEntry to avoid a DB query per hook execution.
         let entries: Vec<(Uuid, Uuid, String, PluginTier, Arc<CircuitBreaker>)> = {
-            let table = self.dispatch_table.lock().unwrap();
+            let table = self.dispatch_table.lock_unpoisoned();
             table
                 .get(hook)
                 .map(|v| {
@@ -331,7 +348,7 @@ impl PluginHookRuntime for PluginRegistry {
         {
             // Collect Script plugins subscribed to this event_type
             let runtimes: Vec<(String, Arc<ScriptPluginRuntime>)> = {
-                let table = self.dispatch_table.lock().unwrap();
+                let table = self.dispatch_table.lock_unpoisoned();
                 table
                     .get(_event_type)
                     .map(|entries| {
@@ -473,7 +490,7 @@ impl PluginLifecycle for PluginRegistry {
 
         // Step 2: Update dispatch table (lock held briefly, no await inside)
         {
-            let mut table = self.dispatch_table.lock().unwrap();
+            let mut table = self.dispatch_table.lock_unpoisoned();
             for entries in table.values_mut() {
                 entries.retain(|e| e.plugin_id != plugin_id);
             }

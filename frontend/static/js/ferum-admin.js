@@ -1,10 +1,78 @@
 (function () {
   'use strict';
 
-  // ── Admin sidebar toggle (mobile) ─────────────────────────────────
-  document.querySelector('[data-action="toggle-admin-sidebar"]')?.addEventListener('click', function () {
-    document.getElementById('adminSidebar')?.classList.toggle('show');
+  // ── Admin sidebar drawer (mobile) ─────────────────────────────────
+  // The same controller the public forum drawer uses. Escape, backdrop, close
+  // button, scroll lock, aria-expanded, and closing when the layout returns to
+  // desktop all come from there rather than being written a second time here.
+  // Serves the mod panel too — mod/base.html extends this template and only
+  // appends to the scripts block.
+  Ferum.initDrawer({
+    id: 'adminSidebar',
+    action: 'toggle-admin-sidebar',
+    desktopQuery: '(min-width: 992px)',
   });
+
+  // ── Reporting timezone picker ─────────────────────────────────────
+  // Same control and same filler as the one on /account — the value is the same
+  // kind of thing, so it should not be a different widget in two places.
+  Ferum.fillTimezoneSelect(document.getElementById('cfg-reporting_timezone'));
+
+  // ── SMTP password reveal ──────────────────────────────────────────
+  // Same eye-toggle helper the auth pages use. The field is type=password so an
+  // API key is not left legible on an admin screen, and reveal exists because
+  // the operator needs to check what they pasted before saving something they
+  // can never read back.
+  Ferum.initPasswordToggle('cfg-smtp_pass');
+
+  // ── Mail provider selection ───────────────────────────────────────
+  // Two visible controls write ONE hidden field, `cfg-mail_provider`, whose value
+  // is `smtp` | `resend` | `off`:
+  //
+  //   * the switch decides off vs. not-off
+  //   * the pills decide which provider, while not-off
+  //
+  // One field rather than one per control, because they are describing a single
+  // stored value: with a control each they could disagree about what a save would
+  // write, and the operator would have no way to tell which one won.
+  //
+  // The previous version of this block was a view over "smtp_host is blank",
+  // which is how "off" used to be stored. That is gone: switching mail off no
+  // longer erases the relay, so nothing here touches a field's value any more.
+  (function () {
+    var hidden = document.getElementById('cfg-mail_provider');
+    var sw     = document.getElementById('mail-enabled');
+    var pills  = document.getElementById('mail-provider-pills');
+    if (!hidden || !sw || !pills) return;
+
+    // Which pill maps to which stored value. Read off the pane each pill targets
+    // so the mapping lives in the markup rather than being duplicated here.
+    function providerOf(btn) {
+      return (btn.getAttribute('data-bs-target') || '').indexOf('resend') !== -1
+        ? 'resend'
+        : 'smtp';
+    }
+
+    function selectedPill() {
+      var active = pills.querySelector('.nav-link.active');
+      return active ? providerOf(active) : 'smtp';
+    }
+
+    function write() {
+      hidden.value = sw.checked ? selectedPill() : 'off';
+    }
+
+    // Initial state comes from the stored value, so the controls always open
+    // agreeing with what is saved.
+    sw.checked = hidden.value !== 'off';
+    write();
+
+    sw.addEventListener('change', write);
+    // `shown.bs.tab` rather than `click`: Bootstrap moves the `active` class
+    // itself, and on click it has not moved yet — reading the DOM there returns
+    // the pill being left, not the one being chosen.
+    pills.addEventListener('shown.bs.tab', write);
+  }());
 
   // ── Primary color picker sync ─────────────────────────────────────
   (function () {
@@ -39,7 +107,7 @@
   function settingsApiError(r) {
     r.clone().json()
       .then(function (d) {
-        showSettingsAlert((d.error && d.error.message) ? d.error.message : 'An error occurred.', 'danger');
+        showSettingsAlert(Ferum.errorMessage(d) || 'An error occurred.', 'danger');
       })
       .catch(function () {
         showSettingsAlert('An error occurred (HTTP ' + r.status + ').', 'danger');
@@ -51,6 +119,12 @@
     // added to any tab are included automatically.
     var body = {};
     document.querySelectorAll('[id^="cfg-"]').forEach(function (el) {
+      // A disabled field is not submitted, matching plain HTML form semantics.
+      // The Email tab disables the SMTP block when RESEND_API_KEY wins, and
+      // without this those values would still be POSTed on every save — which
+      // marks SMTP as "touched" and makes the server rebuild a transport nothing
+      // is using, logging the provider-precedence warning each time.
+      if (el.disabled) return;
       var key = el.id.replace(/^cfg-/, '');
       if (el.type === 'checkbox') {
         body[key] = el.checked ? 'true' : 'false';
@@ -87,6 +161,48 @@
     });
   };
 
+  // Sends a real message through whichever provider is active, to the acting
+  // admin's own address. Modelled on testWebhook: a failed delivery comes back as
+  // HTTP 200 with success:false, so the provider's own explanation is readable
+  // instead of being collapsed into a generic error.
+  window.testEmail = function (btn) {
+    var out = document.getElementById('test-email-result');
+    btn.disabled = true;
+    if (out) {
+      out.classList.remove('d-none', 'text-success', 'text-danger');
+      out.classList.add('text-muted');
+      out.textContent = 'Sending…';
+    }
+    FerumApi.admin.testEmail().then(function (r) {
+      return r.json().then(function (d) { return { ok: r.ok, body: d }; });
+    }).then(function (res) {
+      if (!out) return;
+      out.classList.remove('text-muted');
+      // A non-2xx here is the cooldown or a permission failure — a real error
+      // response, not a delivery report.
+      if (!res.ok) {
+        out.classList.add('text-danger');
+        out.textContent = Ferum.errorMessage(res.body) || 'Could not send the test email.';
+        return;
+      }
+      var result = (res.body && res.body.data) || {};
+      if (result.success) {
+        out.classList.add('text-success');
+        out.textContent = 'Sent to ' + result.sent_to + ' via ' + result.provider + '.';
+      } else {
+        out.classList.add('text-danger');
+        out.textContent = 'Send failed (' + result.provider + '): ' + (result.error || 'unknown error');
+      }
+    }).catch(function () {
+      if (!out) return;
+      out.classList.remove('text-muted');
+      out.classList.add('text-danger');
+      out.textContent = Ferum.t('js-network-error');
+    }).finally(function () {
+      btn.disabled = false;
+    });
+  };
+
   window.uploadBranding = function (input, type) {
     var file = input.files[0];
     if (!file) return;
@@ -97,7 +213,7 @@
     FerumApi.admin.uploadBranding(type, fd).then(function (r) {
       if (!r.ok) {
         return r.json().then(function (d) {
-          if (statusEl) statusEl.innerHTML = '<span class="text-danger">' + Ferum.escapeHtml((d.error && d.error.message) || 'Upload failed.') + '</span>';
+          if (statusEl) statusEl.innerHTML = '<span class="text-danger">' + Ferum.escapeHtml(Ferum.errorMessage(d) || 'Upload failed.') + '</span>';
         });
       }
       return r.json().then(function (d) {
@@ -127,7 +243,7 @@
     FerumApi.admin.removeBranding(type).then(function (r) {
       if (r.ok) location.reload();
       else showSettingsAlert('Failed to remove ' + type + '.', 'danger');
-    }).catch(function () { showSettingsAlert('Network error.', 'danger'); });
+    }).catch(function () { showSettingsAlert(Ferum.t('js-network-error'), 'danger'); });
   };
 
   // ── Permissions panel (Alpine component) ─────────────────────────
@@ -221,8 +337,8 @@
         if (self.form.secret) body.secret = self.form.secret;
         FerumApi.admin.createWebhook(body).then(function (r) {
           if (r.ok) { self.form = { url: '', secret: '', events: [] }; self.load(); }
-          else return r.json().then(function (d) { self.webhookError = (d.error && d.error.message) || 'Failed to add webhook.'; });
-        }).catch(function () { self.webhookError = 'Network error.'; })
+          else return r.json().then(function (d) { self.webhookError = Ferum.errorMessage(d) || 'Failed to add webhook.'; });
+        }).catch(function () { self.webhookError = Ferum.t('js-network-error'); })
           .finally(function () { self.saving = false; });
       },
       testWebhook: function (wh) {
@@ -239,7 +355,7 @@
                 : 'Test failed: ' + (result.error || ('HTTP ' + result.status_code)),
             };
           })
-          .catch(function () { wh.testResult = { success: false, message: 'Network error.' }; })
+          .catch(function () { wh.testResult = { success: false, message: Ferum.t('js-network-error') }; })
           .finally(function () { wh.testing = false; self.webhooks = self.webhooks.slice(); });
       },
       startEdit: function (wh) {
@@ -261,12 +377,36 @@
         if (self.editForm.secret) body.secret = self.editForm.secret;
         FerumApi.admin.updateWebhook(self.editingId, body).then(function (r) {
           if (r.ok) { self.editingId = null; self.load(); }
-          else return r.json().then(function (d) { self.editError = (d.error && d.error.message) || 'Failed to save changes.'; });
-        }).catch(function () { self.editError = 'Network error.'; })
+          else return r.json().then(function (d) { self.editError = Ferum.errorMessage(d) || 'Failed to save changes.'; });
+        }).catch(function () { self.editError = Ferum.t('js-network-error'); })
           .finally(function () { self.saving = false; });
       },
     };
   };
+
+  // Reads the reason a plugin upload was rejected out of the response.
+  //
+  // The body is preferred over `res.statusText`: the server answers a bad
+  // package with 400 and one plain sentence ("This package has no plugin.toml at
+  // its root."), which is the only part that tells the admin what to do. This
+  // used to read `res.statusText || body`, and since statusText is never empty
+  // over HTTP/1.1 the body was dead code — every rejection, whatever the cause,
+  // surfaced as "Bad Request" or "Internal Server Error".
+  //
+  // A genuine server fault still renders the themed HTML error page, so anything
+  // that looks like a document is discarded rather than dumped into the alert.
+  function uploadFailureMessage(res) {
+    return res.text().then(
+      function (body) {
+        var text = (body || '').trim();
+        if (!text || text.charAt(0) === '<') {
+          return res.statusText || ('HTTP ' + res.status);
+        }
+        return text.length > 300 ? text.slice(0, 300) + '…' : text;
+      },
+      function () { return res.statusText || ('HTTP ' + res.status); }
+    );
+  }
 
   // ── Plugin upload modal (Alpine component) ───────────────────────
   // pluginUploadData is extracted as a named function so it can be
@@ -299,8 +439,8 @@
         fetch('/admin/plugins/upload-review', { method: 'POST', body: fd })
           .then(function (res) {
             if (!res.ok) {
-              return res.text().then(function (t) {
-                self.errorMsg = 'Upload failed: ' + (res.statusText || t);
+              return uploadFailureMessage(res).then(function (msg) {
+                self.errorMsg = 'Upload failed: ' + msg;
               });
             }
             return res.text().then(function (html) {
@@ -325,8 +465,8 @@
           .then(function (res) {
             if (res.redirected) { window.location.href = res.url; return; }
             if (!res.ok) {
-              return res.text().then(function (t) {
-                self.errorMsg = 'Install failed: ' + (res.statusText || t);
+              return uploadFailureMessage(res).then(function (msg) {
+                self.errorMsg = 'Install failed: ' + msg;
               });
             }
           })
@@ -403,12 +543,13 @@
   });
 
   // ── Threads page ──────────────────────────────────────────────────
-  window.deleteThread = async function (id, title) {
+  // `slug`, not id: DELETE /api/threads/{slug} resolves the thread by slug.
+  window.deleteThread = async function (slug, title) {
     var ok = await Ferum.showConfirm('Delete Thread', 'Delete "' + title + '"? This will remove all posts. This cannot be undone.', 'Delete thread');
     if (!ok) return;
-    FerumApi.threads.delete(id).then(function (res) {
+    FerumApi.threads.delete(slug).then(function (res) {
       if (res.ok) location.reload();
-      else res.json().then(function (b) { Ferum.toast((b.error && b.error.message) || 'Failed to delete thread.', true); }).catch(function () { Ferum.toast('Failed to delete thread.', true); });
+      else res.json().then(function (b) { Ferum.toast(Ferum.errorMessage(b) || 'Failed to delete thread.', true); }).catch(function () { Ferum.toast('Failed to delete thread.', true); });
     });
   };
 
@@ -416,8 +557,8 @@
   window.resolveReport = function (id, status) {
     FerumApi.mod.resolveReport(id, status).then(function (r) {
       if (r.ok) location.reload();
-      else r.json().then(function (d) { Ferum.toast((d.error && d.error.message) || 'Failed.', true); }).catch(function () { Ferum.toast('Failed.', true); });
-    }).catch(function () { Ferum.toast('Network error.', true); });
+      else r.json().then(function (d) { Ferum.toast(Ferum.errorMessage(d) || 'Failed.', true); }).catch(function () { Ferum.toast('Failed.', true); });
+    }).catch(function () { Ferum.toast(Ferum.t('js-network-error'), true); });
   };
 
   // ── User detail page ───────────────────────────────────────────────
@@ -426,23 +567,8 @@
     if (!ok) return;
     FerumApi.admin.unbanUser(userId).then(function (r) {
       if (r.ok) location.reload();
-      else r.json().then(function (d) { Ferum.toast((d.error && d.error.message) || 'Failed to unban.', true); }).catch(function () { Ferum.toast('Failed to unban.', true); });
-    }).catch(function () { Ferum.toast('Network error.', true); });
-  };
-
-  window.assignRole = function (btn) {
-    var userId = btn.dataset.userId;
-    var select = btn.closest('.card-body').querySelector('select[name=role_id]');
-    var roleId = select && select.value;
-    if (!roleId) return;
-    btn.disabled = true;
-    FerumApi.admin.assignRole(userId, roleId).then(function (r) {
-      if (r.ok) location.reload();
-      else {
-        r.json().then(function (d) { Ferum.toast((d.error && d.error.message) || 'Failed to assign role.', true); }).catch(function () { Ferum.toast('Failed to assign role.', true); });
-        btn.disabled = false;
-      }
-    }).catch(function () { Ferum.toast('Network error.', true); btn.disabled = false; });
+      else r.json().then(function (d) { Ferum.toast(Ferum.errorMessage(d) || 'Failed to unban.', true); }).catch(function () { Ferum.toast('Failed to unban.', true); });
+    }).catch(function () { Ferum.toast(Ferum.t('js-network-error'), true); });
   };
 
   window.revokeRole = async function (userId, roleId, roleName) {
@@ -450,8 +576,8 @@
     if (!ok) return;
     FerumApi.admin.revokeRole(userId, roleId).then(function (r) {
       if (r.ok) location.reload();
-      else r.json().then(function (d) { Ferum.toast((d.error && d.error.message) || 'Failed to remove role.', true); }).catch(function () { Ferum.toast('Failed to remove role.', true); });
-    }).catch(function () { Ferum.toast('Network error.', true); });
+      else r.json().then(function (d) { Ferum.toast(Ferum.errorMessage(d) || 'Failed to remove role.', true); }).catch(function () { Ferum.toast('Failed to remove role.', true); });
+    }).catch(function () { Ferum.toast(Ferum.t('js-network-error'), true); });
   };
 
   window.assignRoleById = async function (userId) {
@@ -471,8 +597,8 @@
     }
     FerumApi.admin.assignRole(userId, roleId).then(function (r) {
       if (r.ok) location.reload();
-      else r.json().then(function (d) { Ferum.toast((d.error && d.error.message) || 'Failed to assign role.', true); }).catch(function () { Ferum.toast('Failed to assign role.', true); });
-    }).catch(function () { Ferum.toast('Network error.', true); });
+      else r.json().then(function (d) { Ferum.toast(Ferum.errorMessage(d) || 'Failed to assign role.', true); }).catch(function () { Ferum.toast('Failed to assign role.', true); });
+    }).catch(function () { Ferum.toast(Ferum.t('js-network-error'), true); });
   };
 
   window.editUserProfile = function (userId) {
@@ -487,9 +613,9 @@
       if (r.ok) {
         Ferum.showFeedback('edit-profile-feedback', 'success', 'Profile updated.');
       } else {
-        r.json().then(function (d) { Ferum.showFeedback('edit-profile-feedback', 'danger', (d.error && d.error.message) || 'Failed to save.'); }).catch(function () { Ferum.showFeedback('edit-profile-feedback', 'danger', 'Failed to save.'); });
+        r.json().then(function (d) { Ferum.showFeedback('edit-profile-feedback', 'danger', Ferum.errorMessage(d) || 'Failed to save.'); }).catch(function () { Ferum.showFeedback('edit-profile-feedback', 'danger', 'Failed to save.'); });
       }
-    }).catch(function () { Ferum.showFeedback('edit-profile-feedback', 'danger', 'Network error.'); });
+    }).catch(function () { Ferum.showFeedback('edit-profile-feedback', 'danger', Ferum.t('js-network-error')); });
   };
 
   window.setUserTrustLevel = async function (userId) {
@@ -502,9 +628,9 @@
       if (r.ok) {
         Ferum.showFeedback('trust-level-feedback', 'success', 'Trust level updated.');
       } else {
-        r.json().then(function (d) { Ferum.showFeedback('trust-level-feedback', 'danger', (d.error && d.error.message) || 'Failed.'); }).catch(function () { Ferum.showFeedback('trust-level-feedback', 'danger', 'Failed.'); });
+        r.json().then(function (d) { Ferum.showFeedback('trust-level-feedback', 'danger', Ferum.errorMessage(d) || 'Failed.'); }).catch(function () { Ferum.showFeedback('trust-level-feedback', 'danger', 'Failed.'); });
       }
-    }).catch(function () { Ferum.showFeedback('trust-level-feedback', 'danger', 'Network error.'); });
+    }).catch(function () { Ferum.showFeedback('trust-level-feedback', 'danger', Ferum.t('js-network-error')); });
   };
 
   window.unlockUser = async function (userId) {
@@ -512,8 +638,8 @@
     if (!ok) return;
     FerumApi.admin.unlockUser(userId).then(function (r) {
       if (r.ok) location.reload();
-      else r.json().then(function (d) { Ferum.toast((d.error && d.error.message) || 'Failed to unlock.', true); }).catch(function () { Ferum.toast('Failed to unlock.', true); });
-    }).catch(function () { Ferum.toast('Network error.', true); });
+      else r.json().then(function (d) { Ferum.toast(Ferum.errorMessage(d) || 'Failed to unlock.', true); }).catch(function () { Ferum.toast('Failed to unlock.', true); });
+    }).catch(function () { Ferum.toast(Ferum.t('js-network-error'), true); });
   };
 
   window.verifyUserEmail = async function (userId) {
@@ -521,53 +647,158 @@
     if (!ok) return;
     FerumApi.admin.verifyUserEmail(userId).then(function (r) {
       if (r.ok) location.reload();
-      else r.json().then(function (d) { Ferum.toast((d.error && d.error.message) || 'Failed to verify.', true); }).catch(function () { Ferum.toast('Failed to verify.', true); });
-    }).catch(function () { Ferum.toast('Network error.', true); });
+      else r.json().then(function (d) { Ferum.toast(Ferum.errorMessage(d) || 'Failed to verify.', true); }).catch(function () { Ferum.toast('Failed to verify.', true); });
+    }).catch(function () { Ferum.toast(Ferum.t('js-network-error'), true); });
   };
 
-  window.confirmBanUser = function (userId, username) {
-    var reason = (document.getElementById('ban-reason') && document.getElementById('ban-reason').value.trim()) || '';
-    var until  = (document.getElementById('ban-until')  && document.getElementById('ban-until').value)         || null;
-    if (!reason) { Ferum.showFeedback('ban-feedback', 'warning', 'Reason is required.'); return; }
-    FerumApi.admin.banUser(userId, reason, until || null).then(function (r) {
-      if (r.ok) location.reload();
-      else r.json().then(function (d) { Ferum.showFeedback('ban-feedback', 'danger', (d.error && d.error.message) || 'Failed to ban.'); }).catch(function () { Ferum.showFeedback('ban-feedback', 'danger', 'Failed to ban.'); });
-    }).catch(function () { Ferum.showFeedback('ban-feedback', 'danger', 'Network error.'); });
-  };
+  // ── Category moderators modal (on /admin/categories) ──────────────
+  //
+  // Assignment posts a user_id picked from /api/admin/lookups/users. It used to
+  // post a typed username, resolved client-side by matching `sublabel` against
+  // '@' + what was typed — against ONE page of an `ilike '%q%'` search. Both
+  // halves failed silently on a user that exists: different case never matched
+  // the string compare, and an exact match ranked past the first page was never
+  // in the array to compare. Both reported "user not found".
+  (function () {
+    var modal = document.getElementById('moderatorsModal');
+    if (!modal) return;
 
-  // ── Moderators page ───────────────────────────────────────────────
-  window.revokeModerator = async function (categoryId, userId, displayName) {
-    var ok = await Ferum.showConfirm('Remove Moderator', 'Remove ' + displayName + ' as moderator for this category?', 'Remove');
-    if (!ok) return;
-    FerumApi.admin.revokeModerator(categoryId, userId).then(function (r) {
-      if (r.ok) location.reload();
-      else r.json().then(function (d) { Ferum.toast((d.error && d.error.message) || 'Failed to remove moderator.', true); }).catch(function () { Ferum.toast('Failed to remove moderator.', true); });
-    }).catch(function () { Ferum.toast('Network error.', true); });
-  };
+    var tbody   = modal.querySelector('#moderators-tbody');
+    var titleEl = modal.querySelector('#mod-modal-category');
+    var picker  = modal.querySelector('ferum-remote-select');
 
-  window.assignModerator = function (btn) {
-    var categoryId = btn.dataset.categoryId;
-    var input = btn.closest('.card-body').querySelector('input[name=username]');
-    var username = input && input.value.trim();
-    if (!username) { Ferum.toast('Username is required.', true); return; }
-    btn.disabled = true;
-    FerumApi.admin.lookupUsers(username).then(function (r) {
-      return r.json();
-    }).then(function (d) {
-      var users = d.data || [];
-      // Match on exact @username via sublabel (e.g. "@alice")
-      var user = users.find(function (u) { return u.sublabel === '@' + username; });
-      if (!user) {
-        Ferum.toast('User "@' + username + '" not found.', true);
-        btn.disabled = false;
+    // `showFeedback` has no counterpart that hides the alert, and calling it
+    // with an empty message renders an empty one instead.
+    function clearFeedback() {
+      var el = document.getElementById('moderators-feedback');
+      if (el) el.classList.add('d-none');
+    }
+
+    function note(text) {
+      tbody.innerHTML = '<tr><td colspan="3" class="text-center text-muted py-3">' +
+                        Ferum.escapeHtml(text) + '</td></tr>';
+    }
+
+    function render(rows) {
+      if (!rows.length) { note(tbody.dataset.emptyText); return; }
+      tbody.innerHTML = rows.map(function (m) {
+        var name = m.display_name || m.username;
+        return '<tr>' +
+          '<td><div class="fw-semibold">' + Ferum.escapeHtml(name) + '</div>' +
+              '<div class="text-muted small">@' + Ferum.escapeHtml(m.username) + '</div></td>' +
+          '<td class="align-middle text-muted small text-nowrap">' +
+              '<time data-abs data-style="date" datetime="' + Ferum.escapeHtml(m.created_at) + '">' +
+              Ferum.escapeHtml(m.created_at) + '</time></td>' +
+          '<td class="align-middle text-end">' +
+              '<button class="btn btn-sm btn-outline-danger" type="button" ' +
+                      'data-admin-action="revoke-moderator" ' +
+                      'data-user-id="' + Ferum.escapeHtml(m.user_id) + '" ' +
+                      'data-display-name="' + Ferum.escapeHtml(name) + '">' +
+              Ferum.escapeHtml(tbody.dataset.removeLabel) + '</button></td>' +
+        '</tr>';
+      }).join('');
+      Ferum.initTimestamps();
+    }
+
+    function load() {
+      note(tbody.dataset.loadingText);
+      FerumApi.admin.listModerators(modal._categoryId).then(function (r) {
+        if (!r.ok) { note('Could not load moderators.'); return; }
+        return r.json().then(function (d) { render(d.data || []); });
+      }).catch(function () { note(Ferum.t('js-network-error')); });
+    }
+
+    // The widget owns its own selected state, so clearing the hidden input
+    // would leave the chosen name still showing. Re-creating the element from
+    // its attributes is what actually resets it.
+    function resetPicker() {
+      if (!picker) return;
+      var fresh = picker.cloneNode(false);
+      picker.replaceWith(fresh);
+      picker = fresh;
+    }
+
+    modal.addEventListener('show.bs.modal', function (e) {
+      var btn = e.relatedTarget;
+      modal._categoryId   = btn && btn.dataset.id;
+      modal._categoryName = (btn && btn.dataset.name) || '';
+      titleEl.textContent = modal._categoryName;
+      clearFeedback();
+      resetPicker();
+      load();
+    });
+
+    window.assignModerator = async function (btn) {
+      var hidden = picker && picker.querySelector('input[name=moderator_user_id]');
+      var userId = hidden && hidden.value;
+      if (!userId) {
+        Ferum.showFeedback('moderators-feedback', 'warning', 'Pick a user to assign.');
         return;
       }
-      return FerumApi.admin.assignModerator(categoryId, user.value).then(function (r2) {
-        if (r2.ok) location.reload();
-        else r2.json().then(function (d2) { Ferum.toast((d2.error && d2.error.message) || 'Failed to assign moderator.', true); btn.disabled = false; }).catch(function () { Ferum.toast('Failed to assign moderator.', true); btn.disabled = false; });
+      var label = picker.querySelector('.rs-value');
+      var name  = (label && label.textContent) || 'this user';
+
+      // Granting is confirmed as well as revoking: this hands out the moderator
+      // role's whole permission set inside the category, and the picker sits one
+      // click away from the wrong row.
+      var ok = await Ferum.showConfirm(
+        'Assign Moderator',
+        'Give ' + name + ' the moderator role in "' + modal._categoryName + '"? ' +
+        'They will be able to pin, lock, move and delete threads and posts here, ' +
+        'and warn or temporarily ban members.',
+        'Assign');
+      if (!ok) return;
+
+      var spinner = btn.querySelector('.fa-spinner');
+      btn.disabled = true;
+      if (spinner) spinner.classList.remove('d-none');
+      FerumApi.admin.assignModerator(modal._categoryId, userId).then(function (r) {
+        if (r.ok) {
+          resetPicker();
+          Ferum.showFeedback('moderators-feedback', 'success', 'Moderator assigned.');
+          load();
+          return;
+        }
+        return r.json().then(function (d) {
+          Ferum.showFeedback('moderators-feedback', 'danger', modMsgFromError(d));
+        });
+      }).catch(function () {
+        Ferum.showFeedback('moderators-feedback', 'danger', Ferum.t('js-network-error'));
+      }).finally(function () {
+        btn.disabled = false;
+        if (spinner) spinner.classList.add('d-none');
       });
-    }).catch(function () { Ferum.toast('Network error.', true); btn.disabled = false; });
-  };
+    };
+
+    window.revokeModerator = async function (userId, displayName) {
+      var ok = await Ferum.showConfirm(
+        'Remove Moderator',
+        'Remove ' + displayName + ' as moderator of "' + modal._categoryName + '"?',
+        'Remove');
+      if (!ok) return;
+      FerumApi.admin.revokeModerator(modal._categoryId, userId).then(function (r) {
+        if (r.ok) {
+          Ferum.showFeedback('moderators-feedback', 'success', 'Moderator removed.');
+          load();
+          return;
+        }
+        return r.json().then(function (d) {
+          Ferum.showFeedback('moderators-feedback', 'danger', modMsgFromError(d));
+        });
+      }).catch(function () {
+        Ferum.showFeedback('moderators-feedback', 'danger', Ferum.t('js-network-error'));
+      });
+    };
+
+    // Every code this endpoint can return — permission_denied,
+    // cannot_grant_permissions_you_lack, role_already_assigned, not_found — is
+    // already phrased in locales/*/errors.ftl and translated by the
+    // translate_errors middleware, so re-stating them here would only add an
+    // English-only copy that drifts.
+    function modMsgFromError(d) {
+      return Ferum.errorMessage(d) || 'The action failed.';
+    }
+  }());
 
   window.deleteRole = async function (id, name, memberCount) {
     var count = parseInt(memberCount, 10) || 0;
@@ -578,8 +809,8 @@
     if (!ok) return;
     FerumApi.admin.deleteRole(id).then(function (r) {
       if (r.ok) location.reload();
-      else r.json().then(function (b) { Ferum.toast((b.error && b.error.message) || 'Failed to delete role.', true); }).catch(function () { Ferum.toast('Failed to delete role.', true); });
-    }).catch(function () { Ferum.toast('Network error.', true); });
+      else r.json().then(function (b) { Ferum.toast(Ferum.errorMessage(b) || 'Failed to delete role.', true); }).catch(function () { Ferum.toast('Failed to delete role.', true); });
+    }).catch(function () { Ferum.toast(Ferum.t('js-network-error'), true); });
   };
 
   // ── Roles page ────────────────────────────────────────────────────
@@ -603,12 +834,12 @@
     FerumApi.admin.createRole(body).then(function (r) {
       if (r.ok) location.reload();
       else {
-        r.json().then(function (d) { Ferum.showFeedback('new-role-feedback', 'danger', (d.error && d.error.message) || 'An error occurred.'); }).catch(function () { Ferum.showFeedback('new-role-feedback', 'danger', 'An error occurred.'); });
+        r.json().then(function (d) { Ferum.showFeedback('new-role-feedback', 'danger', Ferum.errorMessage(d) || 'An error occurred.'); }).catch(function () { Ferum.showFeedback('new-role-feedback', 'danger', 'An error occurred.'); });
         btn.disabled = false;
         if (spinner) spinner.classList.add('d-none');
       }
     }).catch(function () {
-      Ferum.showFeedback('new-role-feedback', 'danger', 'Network error.');
+      Ferum.showFeedback('new-role-feedback', 'danger', Ferum.t('js-network-error'));
       btn.disabled = false;
       if (spinner) spinner.classList.add('d-none');
     });
@@ -676,12 +907,12 @@
     FerumApi.admin.updateRole(id, body).then(function (r) {
       if (r.ok) location.reload();
       else {
-        r.json().then(function (d) { Ferum.toast((d.error && d.error.message) || 'An error occurred.', true); }).catch(function () { Ferum.toast('An error occurred.', true); });
+        r.json().then(function (d) { Ferum.toast(Ferum.errorMessage(d) || 'An error occurred.', true); }).catch(function () { Ferum.toast('An error occurred.', true); });
         btn.disabled = false;
         if (spinner) spinner.classList.add('d-none');
       }
     }).catch(function () {
-      Ferum.toast('Network error.', true);
+      Ferum.toast(Ferum.t('js-network-error'), true);
       btn.disabled = false;
       if (spinner) spinner.classList.add('d-none');
     });
@@ -707,7 +938,7 @@
 
   function catMsgFromError(d) {
     var code    = (d && d.error && d.error.code)    || '';
-    var message = (d && d.error && d.error.message) || '';
+    var message = Ferum.errorMessage(d) || '';
     if (code === 'slug_taken')                 return 'A category with this slug already exists. Choose a different slug.';
     if (code === 'category_has_subcategories') return 'Cannot delete: this category has subcategories. Delete or move them first.';
     if (code === 'category_has_threads')       return 'Cannot delete: this category still has threads. Move or delete the threads first.';
@@ -805,7 +1036,7 @@
     FerumApi.admin.deleteCategory(id).then(function (r) {
       if (r.ok) location.reload();
       else catToastError(r);
-    }).catch(function () { Ferum.toast('Network error.', true); });
+    }).catch(function () { Ferum.toast(Ferum.t('js-network-error'), true); });
   };
 
   // ── Ban form on users/detail page ─────────────────────────────────
@@ -838,12 +1069,16 @@
       );
       if (!ok) return;
       btn.disabled = true;
-      FerumApi.admin.banUser(userId, reason, until || null)
+      // The raw <input type="datetime-local"> value is zoneless and the API
+      // rejects it outright — this used to send `until` unconverted, so every
+      // temporary ban from this form failed with a 422 while permanent bans
+      // (which send null) worked.
+      FerumApi.admin.banUser(userId, reason, Ferum.localInputToIso(until))
         .then(function (r) {
           if (r.ok) location.reload();
-          else r.json().then(function (b) { Ferum.showFeedback('ban-feedback', 'danger', (b.error && b.error.message) || 'Failed to ban user.'); btn.disabled = false; });
+          else r.json().then(function (b) { Ferum.showFeedback('ban-feedback', 'danger', Ferum.errorMessage(b) || 'Failed to ban user.'); btn.disabled = false; });
         })
-        .catch(function () { Ferum.showFeedback('ban-feedback', 'danger', 'Network error.'); btn.disabled = false; });
+        .catch(function () { Ferum.showFeedback('ban-feedback', 'danger', Ferum.t('js-network-error')); btn.disabled = false; });
     });
   }());
 
@@ -854,13 +1089,27 @@
     window.uploadBranding(input, input.dataset.brandingUpload);
   });
 
+  // ── Plugin capability review checkboxes ──────────────────────────
+  // Delegated rather than inline `onchange=`, which the CSP blocks: `script-src`
+  // grants 'self' and 'unsafe-eval' (for Alpine's expression compiler) but never
+  // 'unsafe-inline', so an `on*=` attribute never fires. The review partial
+  // carried six of them, which meant unticking a hook, host, RPC action or the
+  // `db`/`media` grant changed nothing — `granted_capabilities` was still
+  // submitted as the manifest's full request. Delegation also survives the
+  // partial being replaced via innerHTML, which is how it arrives.
+  document.addEventListener('change', function (e) {
+    if (!e.target.closest('#plugin-review-container')) return;
+    if (e.target.type !== 'checkbox') return;
+    window.updatePluginGrant();
+  });
+
   // ── Event delegation for onclick-replaced buttons ─────────────────
   document.addEventListener('click', function (e) {
     var btn = e.target.closest('[data-admin-action]');
     if (!btn) return;
     switch (btn.dataset.adminAction) {
       case 'save-settings':    window.saveSettings(btn);                break;
-      case 'upload-branding':  window.uploadBranding(btn, btn.dataset.brandingType); break;
+      case 'test-email':       window.testEmail(btn);                   break;
       case 'remove-branding':  window.removeBranding(btn.dataset.brandingType); break;
       case 'create-category':  window.createCategory(btn);              break;
       case 'save-category':    window.saveCategory(btn);                break;
@@ -873,14 +1122,13 @@
       case 'verify-email':     window.verifyUserEmail(btn.dataset.userId);                                     break;
       case 'assign-role-by-id': window.assignRoleById(btn.dataset.userId);                                    break;
       case 'unban-user':       window.unbanUser(btn.dataset.userId);                                           break;
-      case 'assign-role':      window.assignRole(btn);                                                         break;
       case 'revoke-role':      window.revokeRole(btn.dataset.userId, btn.dataset.roleId, btn.dataset.roleName); break;
       case 'assign-moderator': window.assignModerator(btn);                             break;
-      case 'revoke-moderator': window.revokeModerator(btn.dataset.categoryId, btn.dataset.userId, btn.dataset.displayName); break;
+      case 'revoke-moderator': window.revokeModerator(btn.dataset.userId, btn.dataset.displayName); break;
       case 'create-role':      window.createRole(btn);                  break;
       case 'save-role':        window.saveRole(btn);                    break;
       case 'delete-role':      window.deleteRole(btn.dataset.roleId, btn.dataset.roleName, btn.dataset.memberCount); break;
-      case 'delete-thread':    window.deleteThread(btn.dataset.threadId, btn.dataset.threadTitle); break;
+      case 'delete-thread':    window.deleteThread(btn.dataset.threadSlug, btn.dataset.threadTitle); break;
     }
   });
 }());

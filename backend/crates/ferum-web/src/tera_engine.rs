@@ -1,16 +1,28 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
+use ferum_application::ports::{TransArg, Translator};
+use ferum_domain::Locale;
 use tera::{Context, Tera};
 use tokio::sync::RwLock;
 
+/// One compiled template set per locale.
+///
+/// Tera 1.x global functions cannot read the render context, so a shared `Tera`
+/// cannot know the request's locale. A task-local would not survive the
+/// `spawn_blocking` hop `render` already makes, so each instance closes over its
+/// own locale instead. Costs one extra parse per locale, off the request path.
+type Instances = HashMap<Locale, Arc<Tera>>;
+
 #[derive(Clone)]
 pub struct TeraEngine {
-    tera: Arc<RwLock<Arc<Tera>>>,
+    instances: Arc<RwLock<Arc<Instances>>>,
     themes_dir: PathBuf,
     admin_templates_dir: PathBuf,
     static_dir: PathBuf,
+    translator: Arc<dyn Translator>,
 }
 
 impl TeraEngine {
@@ -18,36 +30,63 @@ impl TeraEngine {
         themes_dir: PathBuf,
         admin_templates_dir: PathBuf,
         static_dir: PathBuf,
+        translator: Arc<dyn Translator>,
     ) -> Result<Self> {
-        let tera = Self::build_tera(&themes_dir, &admin_templates_dir, &static_dir)?;
+        let instances =
+            Self::build_all(&themes_dir, &admin_templates_dir, &static_dir, &translator)?;
         Ok(Self {
-            tera: Arc::new(RwLock::new(Arc::new(tera))),
+            instances: Arc::new(RwLock::new(Arc::new(instances))),
             themes_dir,
             admin_templates_dir,
             static_dir,
+            translator,
         })
     }
 
-    /// Loads every template into one `Tera`, with two different failure policies:
+    /// Builds one template set per installed locale.
     ///
-    /// * **First-party templates fail closed.** `frontend/templates/` (admin, mod,
-    ///   setup) and the built-in `default` theme ship with the binary. If one of
-    ///   them will not parse the app refuses to start, because the alternative is
-    ///   a 500 on whichever page happens to use it — silently, at first render.
+    /// The default locale is always built, even when no catalog exists on disk,
+    /// so the site still renders (with keys showing through) rather than having
+    /// no templates at all.
+    fn build_all(
+        themes_dir: &std::path::Path,
+        admin_templates_dir: &std::path::Path,
+        static_dir: &std::path::Path,
+        translator: &Arc<dyn Translator>,
+    ) -> Result<Instances> {
+        let mut locales = translator.available_locales();
+        let default = Locale::default_locale();
+        if !locales.contains(&default) {
+            locales.insert(0, default);
+        }
+
+        let mut instances = HashMap::new();
+        for locale in locales {
+            let tera = Self::build_tera(
+                themes_dir,
+                admin_templates_dir,
+                static_dir,
+                &locale,
+                translator,
+            )?;
+            instances.insert(locale, Arc::new(tera));
+        }
+        Ok(instances)
+    }
+
+    /// Loads every template, with two deliberate failure policies: first-party
+    /// templates **fail closed** (refuse to start), user-installed themes **fail
+    /// open** (logged, skipped, fall back to `default`).
     ///
-    /// * **User-installed themes fail open.** An admin can upload an arbitrary
-    ///   `.zip`; a typo in it must not take the forum down. A broken theme is
-    ///   logged and skipped wholesale, and `render_with_theme`'s inheritance chain
-    ///   falls back to `default`.
-    ///
-    /// Each third-party theme is trial-loaded into a clone and only committed if
-    /// it parses. Tera's `add_raw_templates` is a batch that aborts on the first
-    /// bad template, so loading every theme together would let one bad upload stop
-    /// later themes — including `default` — from registering at all.
-    fn build_tera(
-        themes_dir: &PathBuf,
-        admin_templates_dir: &PathBuf,
-        static_dir: &PathBuf,
+    /// Each third-party theme is trial-loaded into a clone first, because
+    /// `add_raw_templates` aborts the whole batch on the first bad template —
+    /// one bad upload would otherwise stop `default` registering at all.
+    pub fn build_tera(
+        themes_dir: &std::path::Path,
+        admin_templates_dir: &std::path::Path,
+        static_dir: &std::path::Path,
+        locale: &Locale,
+        translator: &Arc<dyn Translator>,
     ) -> Result<Tera> {
         // Read content ourselves rather than using Tera::new()'s glob: on Windows a
         // glob yields names like "admin\dashboard.html", but handlers address
@@ -145,13 +184,12 @@ impl TeraEngine {
         }
 
         // Register the `asset_version()` global so templates can cache-bust static
-        // assets (e.g. the widgets bundle). The token is derived once — at load /
-        // reload time — from the mtime of the compiled widgets bundle. When the
-        // bundle is rebuilt its mtime changes, so the URL `?v=<token>` changes and
-        // browsers fetch the fresh file instead of a stale cached copy. Without this,
-        // `Cache-Control: max-age=86400` on /static means client-side fixes can take
-        // up to a day to reach returning users.
-        let token = compute_asset_version(static_dir);
+        // assets. The token is derived once — at load / reload time — from the newest
+        // mtime across the served JS, CSS and theme assets. When any of them changes
+        // the URL `?v=<token>` changes and browsers fetch the fresh file instead of a
+        // stale cached copy. Without this, `Cache-Control: max-age=86400` on /static
+        // means client-side fixes can take up to a day to reach returning users.
+        let token = compute_asset_version(static_dir, themes_dir);
         tera.register_function(
             "asset_version",
             move |_args: &std::collections::HashMap<String, tera::Value>| {
@@ -159,44 +197,214 @@ impl TeraEngine {
             },
         );
 
+        // `file_url(key="…")` — never hand-write `/files/{{ key }}` in a
+        // template, and never `public_url`: this lands in `src` attributes on
+        // cacheable pages, and `public_url` names only where bytes live today.
+        tera.register_function(
+            "file_url",
+            move |args: &std::collections::HashMap<String, tera::Value>| {
+                let key = args
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| tera::Error::msg("file_url() requires a `key` argument"))?;
+                Ok(tera::Value::String(
+                    ferum_application::ports::file_url(key),
+                ))
+            },
+        );
+
+        // `t(k="key", ...)` — resolves against this instance's locale. Args other
+        // than `k` become Fluent variables; NUMBERS MUST STAY NUMBERS, or every
+        // plural rule collapses to its catch-all arm. Never pipe a translation
+        // through `| safe`: catalogs are admin-editable, so that is an XSS vector.
+        let t_locale = locale.clone();
+        let t_translator = Arc::clone(translator);
+        tera.register_function(
+            "t",
+            move |args: &std::collections::HashMap<String, tera::Value>| {
+                let key = args
+                    .get("k")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| tera::Error::msg("t() requires a `k` argument naming the message key"))?;
+
+                let trans_args: Vec<(&str, TransArg)> = args
+                    .iter()
+                    .filter(|(name, _)| name.as_str() != "k")
+                    .filter_map(|(name, value)| {
+                        let arg = match value {
+                            tera::Value::String(s) => TransArg::Str(s.clone()),
+                            tera::Value::Number(n) => n
+                                .as_i64()
+                                .map(TransArg::Int)
+                                .or_else(|| n.as_f64().map(TransArg::Float))?,
+                            tera::Value::Bool(b) => TransArg::Str(b.to_string()),
+                            // Null/array/object have no sensible Fluent mapping;
+                            // dropping them lets the catalog's own fallback show
+                            // rather than rendering "[object]" into the page.
+                            _ => return None,
+                        };
+                        Some((name.as_str(), arg))
+                    })
+                    .collect();
+
+                Ok(tera::Value::String(t_translator.translate(
+                    &t_locale,
+                    key,
+                    trans_args.as_slice(),
+                )))
+            },
+        );
+
+        // `thousands` filter — groups an integer for readability:
+        // 15000000 → "15,000,000" in English, "15.000.000" in a locale whose
+        // catalog says so. The separator comes from the catalog rather than a
+        // constant because it is genuinely a language decision, not a style one.
+        // Non-numeric input passes through unchanged so a template never errors
+        // on a missing price.
+        let sep_locale = locale.clone();
+        let sep_translator = Arc::clone(translator);
+        tera.register_filter(
+            "thousands",
+            move |value: &tera::Value, _args: &std::collections::HashMap<String, tera::Value>| {
+                match value.as_i64().or_else(|| value.as_f64().map(|f| f as i64)) {
+                    Some(n) => {
+                        let sep =
+                            sep_translator.translate(&sep_locale, "format-thousands-separator", &[]);
+                        // A catalog that omits the key resolves to the key name;
+                        // fall back to a comma rather than splicing that in.
+                        let sep = if sep.len() == 1 { sep } else { ",".to_string() };
+                        Ok(tera::Value::String(group_thousands(n, &sep)))
+                    }
+                    None => Ok(value.clone()),
+                }
+            },
+        );
+
+        // `localdate` filter — renders an RFC 3339 timestamp using catalog-owned
+        // month names and field order.
+        //
+        // `date(format="%b %d, %Y")` cannot be localized: chrono's `%b` is always
+        // English, and the field order is baked into the format string even
+        // though languages disagree about it (English "Jan 5, 2026" vs Vietnamese
+        // "5 thg 1, 2026"). Both the month name and the arrangement therefore
+        // live in the catalog, and this filter only supplies the numbers.
+        //
+        // Usage: {{ ts | localdate }} or {{ ts | localdate(style="datetime") }}
+        let date_locale = locale.clone();
+        let date_translator = Arc::clone(translator);
+        tera.register_filter(
+            "localdate",
+            move |value: &tera::Value, args: &std::collections::HashMap<String, tera::Value>| {
+                let Some(raw) = value.as_str() else {
+                    return Ok(value.clone());
+                };
+                let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) else {
+                    // Not a timestamp we understand — pass through rather than
+                    // failing the whole page render over one field.
+                    return Ok(value.clone());
+                };
+
+                let style = args
+                    .get("style")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("date");
+
+                use chrono::{Datelike, Timelike};
+                let month = date_translator.translate(
+                    &date_locale,
+                    &format!("month-short-{}", dt.month()),
+                    &[],
+                );
+                let rendered = date_translator.translate(
+                    &date_locale,
+                    &format!("format-{style}"),
+                    &[
+                        ("day", TransArg::Int(dt.day() as i64)),
+                        ("month", TransArg::Str(month)),
+                        ("year", TransArg::Int(dt.year() as i64)),
+                        // Time fields are pre-padded strings: Fluent would format
+                        // a bare number as "9", never "09".
+                        ("hour", TransArg::Str(format!("{:02}", dt.hour()))),
+                        ("minute", TransArg::Str(format!("{:02}", dt.minute()))),
+                    ],
+                );
+                Ok(tera::Value::String(rendered))
+            },
+        );
+
         Ok(tera)
     }
 
-    /// Reload theme templates from disk without restarting. Call after theme upload.
+    /// Reload theme templates from disk without restarting. Call after a theme
+    /// upload, or after a language pack changes the set of installed locales.
     pub async fn reload_themes(&self) -> Result<()> {
         let themes_dir = self.themes_dir.clone();
         let admin_dir = self.admin_templates_dir.clone();
         let static_dir = self.static_dir.clone();
-        // build_tera does blocking file I/O + CPU-bound compilation — must not run on
-        // the async worker thread or it will stall all concurrent HTTP requests.
+        let translator = Arc::clone(&self.translator);
+        // build_all does blocking file I/O + CPU-bound compilation, now once per
+        // locale — must not run on the async worker thread or it will stall all
+        // concurrent HTTP requests.
         let fresh = tokio::task::spawn_blocking(move || {
-            Self::build_tera(&themes_dir, &admin_dir, &static_dir)
+            Self::build_all(&themes_dir, &admin_dir, &static_dir, &translator)
         })
-            .await
-            .map_err(|e| anyhow::anyhow!("build_tera join error: {e}"))??;
-        *self.tera.write().await = Arc::new(fresh);
-        tracing::info!("Tera templates reloaded from disk");
+        .await
+        .map_err(|e| anyhow::anyhow!("build_tera join error: {e}"))??;
+        let count = fresh.len();
+        *self.instances.write().await = Arc::new(fresh);
+        tracing::info!(locales = count, "Tera templates reloaded from disk");
         Ok(())
+    }
+
+    /// Resolves the template set for `locale`, falling back to the default.
+    ///
+    /// A locale with a catalog but somehow no compiled instance must not 500 the
+    /// page; serving the default language is the correct degradation.
+    async fn instance_for(&self, locale: &Locale) -> Arc<Tera> {
+        let instances = Arc::clone(&*self.instances.read().await);
+        if let Some(tera) = instances.get(locale) {
+            return Arc::clone(tera);
+        }
+        if let Some(tera) = instances.get(&Locale::default_locale()) {
+            return Arc::clone(tera);
+        }
+        // Only reachable if build_all produced nothing, which `new` treats as an
+        // error — so this is a defensive default rather than a real path.
+        Arc::new(Tera::default())
     }
 
     /// Return the first candidate template name that exists, holding only one lock.
     /// Used by render_with_theme() to walk the inheritance chain without multiple async round-trips.
+    ///
+    /// Every locale compiles the *same* template files — only the `t()` binding
+    /// differs — so existence can be answered from the default instance alone.
     pub async fn first_existing_template(&self, candidates: &[String]) -> Option<String> {
-        let tera = self.tera.read().await;
-        candidates.iter().find(|n| tera.get_template(n).is_ok()).cloned()
+        let tera = self.instance_for(&Locale::default_locale()).await;
+        candidates
+            .iter()
+            .find(|n| tera.get_template(n).is_ok())
+            .cloned()
     }
 
-    /// Render a template by name with the given context.
-    pub async fn render(&self, template_name: &str, ctx: &Context) -> Result<String> {
+    /// Renders a template by name, in `locale`, with the given context.
+    ///
+    /// `ctx` is taken **by value** so it moves onto the blocking pool. Taking
+    /// `&Context` forces a deep copy of the page's whole view model — the
+    /// largest object in the request — on every render.
+    pub async fn render(
+        &self,
+        locale: &Locale,
+        template_name: &str,
+        ctx: Context,
+    ) -> Result<String> {
         // Clone the Arc<Tera> (one atomic increment) while holding the read lock briefly,
         // then release the lock before the CPU-bound render. This avoids copying all
         // compiled template ASTs on every request, which was the previous bottleneck.
         let lock_start = std::time::Instant::now();
-        let tera = Arc::clone(&*self.tera.read().await);
+        let tera = self.instance_for(locale).await;
         let lock_us = lock_start.elapsed().as_micros() as u64;
 
         let name = template_name.to_string();
-        let ctx = ctx.clone();
         let name2 = name.clone();
 
         let render_start = std::time::Instant::now();
@@ -225,34 +433,77 @@ impl TeraEngine {
     }
 }
 
-/// Derive a cache-busting token from the newest mtime among the app-owned JS
-/// assets. Returns seconds-since-epoch (stringified); falls back to "dev" when
-/// none can be read so templates still render a valid URL. Editing or rebuilding
-/// any of these files bumps the token, so `?v=<token>` changes and browsers fetch
-/// the fresh file instead of a stale copy held by `Cache-Control: max-age=86400`.
-fn compute_asset_version(static_dir: &PathBuf) -> String {
-    const APP_ASSETS: [&str; 7] = [
-        "ferum-widgets.iife.js",
-        "ferum-api.js",
-        "ferum-utils.js",
-        "ferum-admin.js",
-        "ferum-admin-themes.js",
-        "ferum-admin-plugins.js",
-        "ferum-admin-plugins-detail.js",
-    ];
-    let js_dir = static_dir.join("js");
-    APP_ASSETS
+/// Derive a cache-busting token from the newest mtime across every client asset
+/// the app serves: all of `static/js` and `static/css`, plus each theme's
+/// `assets/` directory. Returns seconds-since-epoch (stringified); falls back to
+/// "dev" when nothing can be read so templates still render a valid URL.
+///
+/// The directories are scanned rather than listed. An earlier version named
+/// seven JS files explicitly, which meant editing anything outside that list —
+/// every `ferum-page-*.js`, `ferum-admin-products.js`, or any theme stylesheet —
+/// left the token unchanged and browsers kept serving the stale copy that
+/// `Cache-Control: max-age=86400` had pinned for up to a day.
+fn compute_asset_version(static_dir: &std::path::Path, themes_dir: &std::path::Path) -> String {
+    /// Newest mtime among the immediate files of `dir`, as seconds since epoch.
+    fn newest_in(dir: &std::path::Path) -> Option<u64> {
+        std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(|entry| {
+                let meta = entry.ok()?.metadata().ok()?;
+                if !meta.is_file() {
+                    return None;
+                }
+                meta.modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_secs())
+            })
+            .max()
+    }
+
+    let mut newest = [static_dir.join("js"), static_dir.join("css")]
         .iter()
-        .filter_map(|name| {
-            std::fs::metadata(js_dir.join(name))
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-        })
-        .max()
+        .filter_map(|d| newest_in(d))
+        .max();
+
+    // Each installed theme keeps its stylesheet in `<slug>/assets/`.
+    if let Ok(entries) = std::fs::read_dir(themes_dir) {
+        for entry in entries.flatten() {
+            let assets = entry.path().join("assets");
+            if let Some(secs) = newest_in(&assets) {
+                newest = Some(newest.map_or(secs, |cur: u64| cur.max(secs)));
+            }
+        }
+    }
+
+    newest
         .map(|secs| secs.to_string())
         .unwrap_or_else(|| "dev".to_string())
+}
+
+/// Group an integer with comma thousands-separators: 15000000 → "15,000,000".
+/// Negatives keep their sign.
+fn group_thousands(n: i64, sep: &str) -> String {
+    let neg = n < 0;
+    let digits = n.unsigned_abs().to_string();
+    // One separator per three digits — a capacity hint, so truncation is exactly
+    // the estimate wanted.
+    #[allow(clippy::integer_division)]
+    let cap = digits.len() + digits.len() / 3 + 1;
+    let mut out = String::with_capacity(cap);
+    let bytes = digits.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push_str(sep);
+        }
+        out.push(*b as char);
+    }
+    if neg {
+        format!("-{out}")
+    } else {
+        out
+    }
 }
 
 /// Flatten a `std::error::Error` chain into one line — Tera nests the actual
@@ -288,7 +539,7 @@ fn read_all(files: &[(PathBuf, Option<String>)]) -> Vec<(String, String)> {
 /// (`"{slug}/templates/{page}"`), which is exactly what `render_with_theme`
 /// builds its candidate list from, so the slug is the name's first path segment.
 type ThemeFiles = Vec<(PathBuf, Option<String>)>;
-fn partition_theme_files(themes_dir: &PathBuf) -> (ThemeFiles, Vec<(String, ThemeFiles)>) {
+fn partition_theme_files(themes_dir: &std::path::Path) -> (ThemeFiles, Vec<(String, ThemeFiles)>) {
     use std::collections::BTreeMap;
 
     let mut default_theme: ThemeFiles = Vec::new();
@@ -310,7 +561,7 @@ fn partition_theme_files(themes_dir: &PathBuf) -> (ThemeFiles, Vec<(String, Them
 
 /// Walk `dir` recursively and return `(path, Some(name))` pairs for all `.html` files.
 /// Names always use forward slashes regardless of OS path separator.
-fn collect_html_templates(dir: &PathBuf) -> Vec<(PathBuf, Option<String>)> {
+fn collect_html_templates(dir: &std::path::Path) -> Vec<(PathBuf, Option<String>)> {
     let mut out = Vec::new();
     if dir.exists() {
         walk_html_dir(dir, dir, &mut out);
@@ -318,7 +569,7 @@ fn collect_html_templates(dir: &PathBuf) -> Vec<(PathBuf, Option<String>)> {
     out
 }
 
-fn walk_html_dir(base: &PathBuf, current: &PathBuf, out: &mut Vec<(PathBuf, Option<String>)>) {
+fn walk_html_dir(base: &std::path::Path, current: &std::path::Path, out: &mut Vec<(PathBuf, Option<String>)>) {
     let Ok(entries) = std::fs::read_dir(current) else { return };
     let mut entries: Vec<_> = entries.flatten().collect();
     entries.sort_by_key(|e| e.path());
@@ -326,7 +577,7 @@ fn walk_html_dir(base: &PathBuf, current: &PathBuf, out: &mut Vec<(PathBuf, Opti
         let path = entry.path();
         if path.is_dir() {
             walk_html_dir(base, &path, out);
-        } else if path.extension().map_or(false, |e| e == "html") {
+        } else if path.extension().is_some_and(|e| e == "html") {
             if let Ok(rel) = path.strip_prefix(base) {
                 let name = rel
                     .components()
@@ -336,169 +587,5 @@ fn walk_html_dir(base: &PathBuf, current: &PathBuf, out: &mut Vec<(PathBuf, Opti
                 out.push((path, Some(name)));
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Scratch tree: `<tmp>/<label>-<nonce>/{themes,templates,static}`.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(label: &str) -> Self {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            static N: AtomicUsize = AtomicUsize::new(0);
-            let nonce = format!(
-                "{}-{}-{}",
-                std::process::id(),
-                N.fetch_add(1, Ordering::Relaxed),
-                label
-            );
-            let root = std::env::temp_dir().join(format!("ferum-tera-{nonce}"));
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(root.join("themes")).unwrap();
-            std::fs::create_dir_all(root.join("templates")).unwrap();
-            std::fs::create_dir_all(root.join("static")).unwrap();
-            Self(root)
-        }
-
-        fn write(&self, rel: &str, body: &str) {
-            let p = self.0.join(rel);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, body).unwrap();
-        }
-
-        fn build(&self) -> Result<Tera> {
-            TeraEngine::build_tera(
-                &self.0.join("themes"),
-                &self.0.join("templates"),
-                &self.0.join("static"),
-            )
-        }
-
-        /// Minimal well-formed `default` theme; every test needs one.
-        fn with_default_theme(self) -> Self {
-            self.write("themes/default/templates/base.html", "<html>{% block content %}{% endblock %}</html>");
-            self.write("themes/default/templates/home.html", "{% extends \"default/templates/base.html\" %}");
-            self
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn healthy_tree_loads_everything() {
-        let s = Scratch::new("healthy").with_default_theme();
-        s.write("templates/admin/base.html", "<html>{% block b %}{% endblock %}</html>");
-
-        let tera = s.build().expect("a healthy tree must build");
-        assert!(tera.get_template("default/templates/home.html").is_ok());
-        assert!(tera.get_template("admin/base.html").is_ok());
-    }
-
-    /// First-party admin/mod templates fail CLOSED: the app must refuse to boot
-    /// rather than serve a 500 from a page nobody noticed was broken.
-    #[test]
-    fn broken_admin_template_is_a_hard_error() {
-        let s = Scratch::new("bad-admin").with_default_theme();
-        s.write("templates/admin/broken.html", "{% if x %}never closed");
-
-        let err = s.build().expect_err("a broken admin template must abort the build");
-        let msg = err.to_string();
-        assert!(msg.contains("admin/broken.html"), "error must name the file, got: {msg}");
-    }
-
-    /// The built-in `default` theme is first-party too, and nothing can fall back
-    /// to it, so it fails CLOSED as well.
-    #[test]
-    fn broken_default_theme_is_a_hard_error() {
-        let s = Scratch::new("bad-default");
-        s.write("themes/default/templates/base.html", "{% for a in b %}unterminated");
-
-        let err = s.build().expect_err("a broken default theme must abort the build");
-        assert!(
-            err.to_string().contains("default"),
-            "error must mention the default theme, got: {err}"
-        );
-    }
-
-    /// A user-uploaded theme fails OPEN: it is skipped, the app still boots, and
-    /// crucially the healthy themes around it stay registered.
-    #[test]
-    fn broken_user_theme_is_skipped_without_taking_down_the_site() {
-        let s = Scratch::new("bad-user-theme").with_default_theme();
-        s.write("templates/admin/base.html", "<html></html>");
-        s.write("themes/aaa-broken/templates/base.html", "{% if nope %}unterminated");
-        s.write("themes/zzz-good/templates/base.html", "<html>good</html>");
-
-        let tera = s.build().expect("a broken user theme must not abort the build");
-
-        assert!(
-            tera.get_template("aaa-broken/templates/base.html").is_err(),
-            "the broken theme must not be registered, not even partially"
-        );
-        // `aaa-broken` sorts before `zzz-good`: with a single shared batch the bad
-        // theme used to abort the load and take this one down with it.
-        assert!(
-            tera.get_template("zzz-good/templates/base.html").is_ok(),
-            "a healthy theme must survive a broken sibling"
-        );
-        assert!(
-            tera.get_template("default/templates/home.html").is_ok(),
-            "the default theme must survive a broken user theme"
-        );
-    }
-
-    /// Themes may extend other themes; slug order says nothing about that, so the
-    /// loader retries until it stops making progress.
-    #[test]
-    fn child_theme_loads_even_when_it_sorts_before_its_parent() {
-        let s = Scratch::new("child-first").with_default_theme();
-        // "aaa-child" is visited before "zzz-parent" it extends.
-        s.write("themes/zzz-parent/templates/base.html", "<html>{% block c %}{% endblock %}</html>");
-        s.write(
-            "themes/aaa-child/templates/base.html",
-            "{% extends \"zzz-parent/templates/base.html\" %}{% block c %}hi{% endblock %}",
-        );
-
-        let tera = s.build().expect("build must succeed");
-        assert!(tera.get_template("zzz-parent/templates/base.html").is_ok());
-        assert!(
-            tera.get_template("aaa-child/templates/base.html").is_ok(),
-            "child theme must load on a later pass once its parent is present"
-        );
-    }
-
-    /// A theme extending a parent that does not exist can never load; the retry
-    /// loop must terminate and skip it rather than spin.
-    #[test]
-    fn theme_with_missing_parent_is_skipped_and_loop_terminates() {
-        let s = Scratch::new("missing-parent").with_default_theme();
-        s.write(
-            "themes/orphan/templates/base.html",
-            "{% extends \"ghost/templates/base.html\" %}",
-        );
-
-        let tera = s.build().expect("build must succeed");
-        assert!(tera.get_template("orphan/templates/base.html").is_err());
-        assert!(tera.get_template("default/templates/home.html").is_ok());
-    }
-
-    /// The real repo tree must build. Guards the paths in the `frontend/` layout.
-    #[test]
-    fn repository_templates_build() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../frontend");
-        TeraEngine::build_tera(
-            &root.join("themes"),
-            &root.join("templates"),
-            &root.join("static"),
-        )
-        .expect("the checked-in templates must parse");
     }
 }

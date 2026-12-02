@@ -16,11 +16,63 @@ pub struct InMemoryCacheService {
     store: Arc<DashMap<String, CacheEntry>>,
 }
 
+impl Default for InMemoryCacheService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// How often expired entries are swept. Matches `InMemoryRateLimiter`'s cadence;
+/// the cost is one `retain` pass over the map, and entries are still evicted
+/// lazily on read in between, so this only has to catch what is never read again.
+const EVICT_INTERVAL: Duration = Duration::from_secs(300);
+
 impl InMemoryCacheService {
     pub fn new() -> Self {
-        Self {
-            store: Arc::new(DashMap::new()),
-        }
+        let store: Arc<DashMap<String, CacheEntry>> = Arc::new(DashMap::new());
+
+        // Sweep expired entries. Without it the map only shrinks when the same
+        // key is read again, and these keys are per-user — every visitor who
+        // ever authenticates leaves an entry nothing revisits, so it grows for
+        // the life of the process.
+        //
+        // `Weak` + `break`, or the eviction task holds the map alive and becomes
+        // its own leak.
+        let store_weak = Arc::downgrade(&store);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(EVICT_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(map) = store_weak.upgrade() else { break };
+                let removed = Self::sweep(&map);
+                if removed > 0 {
+                    tracing::debug!(removed, remaining = map.len(), "in-memory cache swept");
+                }
+            }
+        });
+
+        Self { store }
+    }
+
+    /// Drops every expired entry, returning how many were removed.
+    ///
+    /// Split out from the interval task so it can be driven directly: the task
+    /// itself fires every five minutes, which no test is going to wait for, and
+    /// the eviction *rule* is the part worth pinning.
+    fn sweep(store: &DashMap<String, CacheEntry>) -> usize {
+        let before = store.len();
+        store.retain(|_, entry| !Self::is_expired(entry));
+        before - store.len()
+    }
+
+    /// Drops every expired entry, returning how many were removed.
+    ///
+    /// `pub` for the test that asserts entries which are never read again are
+    /// still reclaimed — the exact case the periodic sweep exists for, and the
+    /// one that lazy eviction on read cannot cover.
+    pub fn evict_expired(&self) -> usize {
+        Self::sweep(&self.store)
     }
 
     fn is_expired(entry: &CacheEntry) -> bool {

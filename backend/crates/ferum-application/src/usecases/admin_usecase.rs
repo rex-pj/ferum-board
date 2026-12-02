@@ -16,6 +16,7 @@ use ferum_domain::repositories::audit_log_repository::AuditLogRepository;
 use ferum_domain::repositories::category_repository::{
     CategoryRepository, NewCategory, UpdateCategory,
 };
+use ferum_domain::repositories::permission_repository::PermissionRepository;
 use ferum_domain::repositories::role_repository::RoleRepository;
 use ferum_domain::repositories::user_repository::UserRepository;
 use ferum_domain::repositories::user_role_repository::UserRoleRepository;
@@ -24,6 +25,10 @@ use ferum_domain::AuthUser;
 pub struct AdminUseCase {
     pub categories: Arc<dyn CategoryRepository>,
     pub roles: Arc<dyn RoleRepository>,
+    /// Lets `assign_moderator` apply the same escalation guard `assign_role`
+    /// does. Optional so existing test builders keep compiling; when absent the
+    /// guard is skipped, and `startup.rs` always supplies it.
+    permissions: Option<Arc<dyn PermissionRepository>>,
     pub user_roles: Arc<dyn UserRoleRepository>,
     pub users: Arc<dyn UserRepository>,
     pub audit_log: Arc<dyn AuditLogRepository>,
@@ -43,6 +48,7 @@ impl AdminUseCase {
         Self {
             categories,
             roles,
+            permissions: None,
             user_roles,
             users,
             audit_log,
@@ -53,6 +59,11 @@ impl AdminUseCase {
 
     pub fn with_plugin_runtime(mut self, runtime: Arc<dyn PluginHookRuntime>) -> Self {
         self.plugin_runtime = runtime;
+        self
+    }
+
+    pub fn with_permissions(mut self, permissions: Arc<dyn PermissionRepository>) -> Self {
+        self.permissions = Some(permissions);
         self
     }
 
@@ -73,7 +84,7 @@ impl AdminUseCase {
         PermissionChecker::can_manage_categories(actor)?;
 
         if crate::validators::is_reserved_slug(&cmd.slug) {
-            return Err(AppError::unprocessable("slug_reserved"));
+            return Err(AppError::invalid("slug_reserved"));
         }
         if self.categories.find_by_slug(&cmd.slug).await?.is_some() {
             return Err(AppError::Conflict("slug_taken".to_string()));
@@ -82,7 +93,10 @@ impl AdminUseCase {
         if let Some(parent_id) = cmd.parent_id {
             let parent = self.categories.find_by_id(parent_id).await?.or_not_found()?;
             if parent.parent_id.is_some() {
-                return Err(AppError::unprocessable("Max 2 levels of category nesting"));
+                return Err(AppError::invalid_with(
+                    "category_nesting_too_deep",
+                    [("max_depth", crate::constants::MAX_CATEGORY_DEPTH.into())],
+                ));
             }
         }
 
@@ -127,12 +141,43 @@ impl AdminUseCase {
 
         if let Some(ref slug) = cmd.slug {
             if crate::validators::is_reserved_slug(slug) {
-                return Err(AppError::unprocessable("slug_reserved"));
+                return Err(AppError::invalid("slug_reserved"));
             }
             if let Some(existing) = self.categories.find_by_slug(slug).await? {
                 if existing.id != id {
                     return Err(AppError::Conflict("slug_taken".to_string()));
                 }
+            }
+        }
+
+        // `create` checks the parent; this did not, so the same rules could be
+        // broken by editing afterwards. `Some(None)` clears the parent and is
+        // always fine; `None` leaves it untouched.
+        if let Some(Some(new_parent_id)) = cmd.parent_id {
+            if new_parent_id == id {
+                return Err(AppError::invalid("category_cannot_be_its_own_parent"));
+            }
+
+            let parent = self.categories.find_by_id(new_parent_id).await?.or_not_found()?;
+
+            // Same rule as `create`. It also rules out a two-node cycle: for
+            // B to point back at A, B would have to be A's child, and a category
+            // with a parent cannot be one.
+            if parent.parent_id.is_some() {
+                return Err(AppError::invalid_with(
+                    "category_nesting_too_deep",
+                    [("max_depth", crate::constants::MAX_CATEGORY_DEPTH.into())],
+                ));
+            }
+
+            // Only `update` needs this: a category that already has children
+            // would become the middle of a three-level chain. A newly created one
+            // has none, which is why `create` gets away without it.
+            if self.categories.has_children(id).await? {
+                return Err(AppError::invalid_with(
+                    "category_nesting_too_deep",
+                    [("max_depth", crate::constants::MAX_CATEGORY_DEPTH.into())],
+                ));
             }
         }
 
@@ -247,7 +292,31 @@ impl AdminUseCase {
             .await?
             .ok_or_else(|| AppError::internal("moderator role not found".to_string()))?;
 
+        // The same escalation guard as `RoleUseCase::assign_role` — this grants
+        // the identical role by a different door, scoped to a category. Without
+        // it a limited admin holding only `admin.users` could appoint themselves
+        // moderator here and pick up `moderation.ban_temp`.
+        //
+        // Free on a default install, where the only role with `admin.users` is
+        // `admin`; it binds exactly when someone has created a limited admin.
+        if let Some(permissions) = self.permissions.as_ref() {
+            let role_perms = permissions.list_for_role(mod_role.id).await?;
+            let actor_has_all = role_perms
+                .iter()
+                .all(|p| actor.has_perm(&p.key) || actor.has_perm_in(&p.key, category_id));
+            if !actor_has_all {
+                return Err(AppError::forbidden("cannot_grant_permissions_you_lack"));
+            }
+        }
+
         let assignment = self.user_roles.assign(user_id, mod_role.id, Some(category_id), actor.id, None).await?;
+
+        // Effective permissions are resolved from this key and cached for five
+        // minutes. `revoke_moderator` has always dropped it; this side did not,
+        // so a newly appointed moderator held none of their new permissions
+        // until the entry happened to expire — an admin action that reported
+        // success and then did nothing for up to five minutes.
+        self.cache.del(&format!("user:roles:{}", user_id)).await.ok();
 
         self.audit_log
             .append(AuditLog::user_action(
@@ -307,23 +376,27 @@ impl AdminUseCase {
         sort_dir: Option<&str>,
     ) -> Result<(Vec<User>, u64), AppError> {
         PermissionChecker::can_manage_users(actor)?;
-        self.users.list_paginated(page, per_page, search, sort_by, sort_dir).await
+        // The only list endpoint that had no ceiling of its own — it relied
+        // entirely on the handler's. That happened to agree, but it left no
+        // backstop: lowering the handler's number without touching this one
+        // would silently reintroduce the pagination mismatch that
+        // MAX_LIST_PAGE_SIZE exists to prevent. Clamped here so the invariant
+        // holds at the layer that owns it.
+        self.users
+            .list_paginated(
+                page.max(1),
+                per_page.clamp(1, crate::constants::MAX_LIST_PAGE_SIZE),
+                search,
+                sort_by,
+                sort_dir,
+            )
+            .await
     }
 
     #[tracing::instrument(skip(self, actor), fields(user_id = %actor.id, target_user_id = %id))]
     pub async fn get_user(&self, actor: &AuthUser, id: Uuid) -> Result<User, AppError> {
         PermissionChecker::can_manage_users(actor)?;
         self.users.find_by_id(id).await?.or_not_found()
-    }
-
-    #[tracing::instrument(skip(self, actor, reason), fields(user_id = %actor.id, target_user_id = %id))]
-    pub async fn permanent_ban(
-        &self,
-        actor: &AuthUser,
-        id: Uuid,
-        reason: String,
-    ) -> Result<(), AppError> {
-        self.ban(actor, id, reason, None).await
     }
 
     /// Admin ban with an optional expiry. `banned_until: None` means permanent.
@@ -336,6 +409,20 @@ impl AdminUseCase {
         banned_until: Option<DateTime<Utc>>,
     ) -> Result<(), AppError> {
         PermissionChecker::can_ban_permanent(actor)?;
+
+        // `ModerationUseCase` refuses this for temp bans; the permanent path had no
+        // equivalent. Now that a ban withdraws administrative capability, a sole
+        // admin banning themselves cannot get back in — login refuses banned users.
+        if id == actor.id {
+            return Err(AppError::forbidden("cannot_moderate_self"));
+        }
+
+        // `None` is a permanent ban and always takes effect. A `Some` in the past
+        // does not — see `ModerationUseCase::temp_ban`.
+        if banned_until.is_some_and(|until| until <= Utc::now()) {
+            return Err(AppError::invalid("ban_until_in_past"));
+        }
+
         self.users.find_by_id(id).await?.or_not_found()?;
 
         let hook_ctx = HookContext {
@@ -379,7 +466,7 @@ impl AdminUseCase {
             .set(&format!("user:banned:{}", id), "1", ttl)
             .await
             .ok();
-        self.cache.del_prefix(&format!("refresh:{}:", id)).await.ok();
+        self.cache.del_prefix(&crate::usecases::refresh_token_prefix(id)).await.ok();
         self.cache.del(&format!("user:roles:{}", id)).await.ok();
 
         self.audit_log
@@ -443,7 +530,7 @@ impl AdminUseCase {
                 created_from,
                 created_to,
                 page,
-                per_page.min(50),
+                per_page.min(crate::constants::MAX_LIST_PAGE_SIZE),
             )
             .await
     }
@@ -486,7 +573,15 @@ impl AdminUseCase {
     ) -> Result<(), AppError> {
         PermissionChecker::can_manage_users(actor)?;
         self.users.find_by_id(id).await?.or_not_found()?;
-        self.users.set_trust_level(id, level.clone()).await?;
+        self.users.set_trust_level(id, level).await?;
+
+        // `trust_level` is carried in the access token, not re-read per request
+        // like permissions are — so without this a demotion would not take
+        // effect until the user's current token expired, leaving upload/embed
+        // rights active for up to a full token lifetime after being revoked.
+        // Forcing re-authentication is the cheap, correct fix for a rare admin
+        // action; the alternative is a per-request user lookup on the hot path.
+        crate::usecases::invalidate_sessions(self.cache.as_ref(), id).await;
 
         self.audit_log
             .append(AuditLog::user_action(
@@ -510,10 +605,22 @@ impl AdminUseCase {
     }
 
     #[tracing::instrument(skip(self, actor), fields(user_id = %actor.id, target_user_id = %id))]
+    /// Marks an address verified on the owner's behalf.
+    ///
+    /// **Must also promote New → Basic**, like both self-service paths do:
+    /// `Basic` is the floor for posting, so verifying without it leaves the user
+    /// refused with `trust_level_insufficient` and no screen explaining why.
+    ///
+    /// Guarded on current state — only ever promotes, so re-verifying an
+    /// established member cannot knock a Regular back to Basic.
     pub async fn verify_user_email(&self, actor: &AuthUser, id: Uuid) -> Result<(), AppError> {
         PermissionChecker::can_manage_users(actor)?;
-        self.users.find_by_id(id).await?.or_not_found()?;
-        self.users.set_email_verified(id).await
+        let user = self.users.find_by_id(id).await?.or_not_found()?;
+        if user.is_email_verified {
+            return Ok(());
+        }
+        self.users.set_email_verified(id).await?;
+        self.users.set_trust_level(id, TrustLevel::Basic).await
     }
 
     /// Lightweight user search for remote-select pickers (author/actor filters).
@@ -529,7 +636,13 @@ impl AdminUseCase {
     ) -> Result<(Vec<User>, u64), AppError> {
         PermissionChecker::can_manage_users(actor)?;
         self.users
-            .list_paginated(page.max(1), per_page.clamp(1, 50), q, Some("username"), Some("asc"))
+            .list_paginated(
+                page.max(1),
+                per_page.clamp(1, crate::constants::MAX_LIST_PAGE_SIZE),
+                q,
+                Some("username"),
+                Some("asc"),
+            )
             .await
     }
 }

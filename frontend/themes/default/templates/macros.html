@@ -8,9 +8,9 @@
 
 {# ── avatar ───────────────────────────────────────────────────────
    Renders a circular avatar image with a fallback initials circle.
-   size: 24 | 32 | 40 | 80 | 96
+   size: 22 | 24 | 28 | 32 | 36 | 38 | 80
 #}
-{% macro avatar(url, name, size=40) %}
+{% macro avatar(url, name, size=32) %}
 {% if url %}
   <img src="{{ url }}"
        class="fr-avatar fr-avatar--{{ size }}"
@@ -30,13 +30,13 @@
 #}
 {% macro thread_status_icons(is_pinned=false, is_solved=false, is_locked=false) %}
 {% if is_pinned %}
-  <i class="fa-solid fa-thumbtack fr-status-icon fr-status-icon--pinned" title="Pinned"></i>
+  <i class="fa-solid fa-thumbtack fr-status-icon fr-status-icon--pinned" title="{{ t(k='ui-pinned') }}"></i>
 {% endif %}
 {% if is_solved %}
-  <i class="fa-solid fa-circle-check fr-status-icon fr-status-icon--solved" title="Solved"></i>
+  <i class="fa-solid fa-circle-check fr-status-icon fr-status-icon--solved" title="{{ t(k='ui-solved') }}"></i>
 {% endif %}
 {% if is_locked %}
-  <i class="fa-solid fa-lock fr-status-icon fr-status-icon--locked" title="Locked"></i>
+  <i class="fa-solid fa-lock fr-status-icon fr-status-icon--locked" title="{{ t(k='ui-locked') }}"></i>
 {% endif %}
 {% endmacro thread_status_icons %}
 
@@ -46,40 +46,21 @@
 #}
 {% macro thread_status_badges(is_pinned=false, is_solved=false, is_locked=false, best_answer_href="") %}
 {% if is_pinned %}
-  <span class="badge bg-primary me-1"><i class="fa-solid fa-thumbtack me-1"></i>Pinned</span>
+  <span class="badge bg-primary me-1"><i class="fa-solid fa-thumbtack me-1"></i>{{ t(k="ui-pinned") }}</span>
 {% endif %}
 {% if is_solved %}
   {% if best_answer_href %}
-    <a href="{{ best_answer_href }}" class="badge bg-success me-1 text-decoration-none" title="Jump to best answer">
-      <i class="fa-solid fa-circle-check me-1"></i>Solved
+    <a href="{{ best_answer_href }}" class="badge bg-success me-1 text-decoration-none" title="{{ t(k='ui-jump-to-best-answer') }}">
+      <i class="fa-solid fa-circle-check me-1"></i>{{ t(k="ui-solved") }}
     </a>
   {% else %}
-    <span class="badge bg-success me-1"><i class="fa-solid fa-circle-check me-1"></i>Solved</span>
+    <span class="badge bg-success me-1"><i class="fa-solid fa-circle-check me-1"></i>{{ t(k="ui-solved") }}</span>
   {% endif %}
 {% endif %}
 {% if is_locked %}
-  <span class="badge bg-secondary me-1"><i class="fa-solid fa-lock me-1"></i>Locked</span>
+  <span class="badge bg-secondary me-1"><i class="fa-solid fa-lock me-1"></i>{{ t(k="ui-locked") }}</span>
 {% endif %}
 {% endmacro thread_status_badges %}
-
-
-{# ── tag_chip ─────────────────────────────────────────────────────
-   Single tag chip with dynamic --tag-color CSS variable.
-   linked=true  → <a href="/forum?tag={slug}">
-   linked=false → <span>
-   extra_class  → appended to class (e.g. "fr-link-elevated" in stretched-link contexts)
-   Note: style="--tag-color:..." is intentional — per-instance CSS variable injection.
-#}
-{% macro tag_chip(tag, linked=true, extra_class="") %}
-{% if linked %}
-  <a href="/?tag={{ tag.slug }}"
-     class="fr-tag-chip {{ extra_class }}"
-     style="--tag-color: {{ tag.color | default(value='#6b7280') }}">{{ tag.name }}</a>
-{% else %}
-  <span class="fr-tag-chip {{ extra_class }}"
-        style="--tag-color: {{ tag.color | default(value='#6b7280') }}">{{ tag.name }}</span>
-{% endif %}
-{% endmacro tag_chip %}
 
 
 {# ── tag_list ─────────────────────────────────────────────────────
@@ -118,21 +99,272 @@
 {% endmacro color_dot %}
 
 
+{# ── product_type_label ───────────────────────────────────────────
+   Display label for a product_type enum value.
+   furniture → Furniture | material → Material | room → Room
+#}
+{% macro product_type_label(code) %}
+{%- if code == "furniture" -%}{{ t(k="ui-product-type-furniture") }}
+{%- elif code == "material" -%}{{ t(k="ui-product-type-material") }}
+{%- elif code == "room" -%}{{ t(k="ui-product-type-room") }}
+{%- else -%}{{ code }}
+{%- endif -%}
+{% endmacro product_type_label %}
+
+
+{# ── product_card ─────────────────────────────────────────────────
+   The catalogue card, used by both /catalog and /search. One definition on
+   purpose: a product found by searching and the same product found by browsing
+   must carry the same signals, and two copies of this markup would drift.
+
+   p needs: slug, name, primary_image_key, price_min, price_max,
+            review_count, avg_overall, product_type, style.
+#}
+{% macro product_card(p) %}
+<a href="/catalog/{{ p.slug }}" class="fr-product-card">
+  <div class="fr-product-thumb">
+    {% if p.primary_image_key %}
+      <img src="{{ file_url(key=p.primary_image_key) }}" alt="{{ p.name }}" loading="lazy">
+    {% else %}
+      <i class="fa-solid fa-couch fa-2x opacity-25" aria-hidden="true"></i>
+    {% endif %}
+  </div>
+  <div class="fr-product-card-body">
+    <div class="fr-product-name">{{ p.name }}</div>
+    <div class="fr-product-price">
+      {% if p.price_min %}
+        {{ p.price_min | thousands }}₫{% if p.price_max and p.price_max != p.price_min %} – {{ p.price_max | thousands }}₫{% endif %}
+      {% else %}<span class="text-muted fw-normal">{{ t(k="ui-price-on-request") }}</span>{% endif %}
+    </div>
+    {# Rating score — the review platform's primary signal.
+
+       Both numbers carry their own unit. "5 (1)" was two bare numbers with
+       nothing saying which was the score and which the sample size, sitting
+       directly under a price range that is also two numbers — so the line
+       read as more price data. The score states its scale and the count is
+       spelled out, which also puts the emphasis where it belongs: on a
+       review card the sample size is what makes the score mean anything. #}
+    <div class="fr-rating-line mt-1">
+      {% if p.review_count and p.review_count > 0 and p.avg_overall %}
+        <span class="text-warning"><i class="fa-solid fa-star" aria-hidden="true"></i></span>
+        <span class="fw-semibold text-body">{{ p.avg_overall | round(precision=1) }}/5</span>
+        <span class="text-muted">· {{ p.review_count }} {{ t(k="ui-reviews-label", count=p.review_count) }}</span>
+      {% else %}
+        <span class="text-muted"><i class="fa-regular fa-star me-1" aria-hidden="true"></i>{{ t(k="ui-no-reviews-yet") }}</span>
+      {% endif %}
+    </div>
+    <div class="mt-1">
+      <span class="fr-review-chip">{{ self::product_type_label(code=p.product_type) }}</span>
+      {% if p.style %}<span class="fr-product-meta ms-1">{{ p.style }}</span>{% endif %}
+    </div>
+  </div>
+</a>
+{% endmacro product_card %}
+
+
+{# ── material_category_label ──────────────────────────────────────
+   Display label for a material category code.
+#}
+{% macro material_category_label(c) %}
+{%- if c == "wood_natural" -%}{{ t(k="ui-material-wood-natural") }}
+{%- elif c == "wood_engineered" -%}{{ t(k="ui-material-wood-engineered") }}
+{%- elif c == "rattan_bamboo" -%}{{ t(k="ui-material-rattan-bamboo") }}
+{%- elif c == "metal" -%}{{ t(k="ui-material-metal") }}
+{%- elif c == "fabric" -%}{{ t(k="ui-material-fabric") }}
+{%- elif c == "leather" -%}{{ t(k="ui-material-leather") }}
+{%- elif c == "stone" -%}{{ t(k="ui-material-stone") }}
+{%- elif c == "glass" -%}{{ t(k="ui-material-glass") }}
+{%- elif c == "plastic" -%}{{ t(k="ui-material-plastic") }}
+{%- elif c == "other" -%}{{ t(k="ui-material-other") }}
+{%- else -%}{{ c | replace(from="_", to=" ") | title }}
+{%- endif -%}
+{% endmacro material_category_label %}
+
+
+{# ── rating_stars ─────────────────────────────────────────────────
+   Read-only 5-star display for an average/whole score (0–5).
+   value: number (may be fractional) | count: optional review count
+#}
+{% macro rating_stars(value, count=0) %}
+<span class="fr-rating" aria-label="{{ value }} out of 5">
+  {% for i in range(end=5) %}
+    {%- if value >= i + 1 -%}
+      <i class="fa-solid fa-star text-warning" aria-hidden="true"></i>
+    {%- elif value > i -%}
+      <i class="fa-solid fa-star-half-stroke text-warning" aria-hidden="true"></i>
+    {%- else -%}
+      <i class="fa-regular fa-star text-warning" aria-hidden="true"></i>
+    {%- endif -%}
+  {% endfor %}
+  <span class="fw-semibold ms-1">{{ value | round(precision=1) }}</span>
+  {% if count and count > 0 %}<span class="text-muted small">({{ count }})</span>{% endif %}
+</span>
+{% endmacro rating_stars %}
+
+
+{# ── star_input ───────────────────────────────────────────────────
+   Interactive 1–5 star picker backed by a hidden input (#rate-{dim}).
+   Enhanced by ferum-page-new-thread.js (initStars): click to set,
+   click again to clear (optional dims), hover to preview.
+   large=true → prominent variant used for the required "overall" score.
+#}
+{% macro star_input(dim, large=false, required=false) %}
+<div class="fr-star-input{% if large %} fr-star-input--lg{% endif %}"
+     data-dim="{{ dim }}"{% if required %} data-required="1"{% endif %}>
+  <input type="hidden" id="rate-{{ dim }}" value="">
+  {% for n in range(start=1, end=6) %}
+  <button type="button" class="fr-star-btn" data-val="{{ n }}" aria-label="{{ n }} stars"
+          title="{% if n == 1 %}Terrible{% elif n == 2 %}Poor{% elif n == 3 %}Average{% elif n == 4 %}Good{% else %}Excellent{% endif %}">
+    <i class="fa-regular fa-star" aria-hidden="true"></i>
+  </button>
+  {% endfor %}
+</div>
+{% endmacro star_input %}
+
+
+{# ── subscore_row ─────────────────────────────────────────────────
+   One review sub-dimension as a labelled progress bar (value 1–5).
+   Renders nothing when value is empty, so optional dimensions stay hidden.
+   Meant to sit inside a Bootstrap .row (renders its own column).
+   label_key → a `ui-*` translation key (e.g. "ui-durability"), resolved here
+               rather than at the call site, so every caller is forced through
+               the catalog instead of passing raw English text.
+   avg=true  → value is an average; show it rounded to 1 decimal.
+   cols      → column classes (e.g. "col-6" for a 2-up layout).
+#}
+{% macro subscore_row(label_key, value, avg=false, cols="col-6 col-md-4", bar_class="bg-warning") %}
+{% if value %}
+{% set label = t(k=label_key) %}
+<div class="{{ cols }}">
+  <div class="small text-muted">{{ label }}</div>
+  <div class="d-flex align-items-center gap-2">
+    <div class="progress flex-grow-1" style="height:6px" role="progressbar"
+         aria-label="{{ label }}" aria-valuenow="{{ value }}" aria-valuemin="0" aria-valuemax="5">
+      <div class="progress-bar {{ bar_class }}" style="width: {{ value * 20 }}%"></div>
+    </div>
+    <span class="small fw-semibold" style="min-width:1.5rem">{% if avg %}{{ value | round(precision=1) }}{% else %}{{ value }}{% endif %}/5</span>
+  </div>
+</div>
+{% endif %}
+{% endmacro subscore_row %}
+
+
+{# ── subscore_chip ────────────────────────────────────────────────
+   One sub-dimension as a plain "label + score" chip, with no bar.
+   Used when the sample is too small for a bar to mean anything: at one
+   or two reviews every dimension tends to the same value, and five equal
+   bars imply a comparison the data does not support. Renders nothing
+   when value is empty, matching subscore_row.
+   label_key → same convention as subscore_row: a translation key, not text.
+#}
+{% macro subscore_chip(label_key, value) %}
+{%- if value %}<span class="fr-review-chip">{{ t(k=label_key) }} <strong>{{ value | round(precision=1) }}</strong>/5</span>{% endif -%}
+{% endmacro subscore_chip %}
+
+
+{# ── rating_headline ──────────────────────────────────────────────
+   Prominent average score for a product panel.
+
+   Differs from rating_stars, which is the compact inline form used in
+   cards and lists: here the score and the review count are separated and
+   individually labelled. Rendered together and unlabelled they read as
+   one figure — "4 (1) reviews" parses as neither "4/5" nor "1 review".
+#}
+{% macro rating_headline(value, count) %}
+{# role="img" is required: aria-label on a bare <div> is ignored by most screen
+   readers, so without it the stars, the score and the count are all hidden. #}
+<div class="fr-rating-headline" role="img"
+     aria-label="{{ t(k='ui-rating-headline-aria', score=value | round(precision=1), count=count) }}">
+  <span aria-hidden="true">
+    {% for i in range(end=5) %}
+      {%- if value >= i + 1 -%}
+        <i class="fa-solid fa-star text-warning"></i>
+      {%- elif value > i -%}
+        <i class="fa-solid fa-star-half-stroke text-warning"></i>
+      {%- else -%}
+        <i class="fa-regular fa-star text-warning"></i>
+      {%- endif -%}
+    {% endfor %}
+  </span>
+  <span class="fr-rating-score" aria-hidden="true">
+    {{ value | round(precision=1) }}<span class="fr-rating-max">/5</span>
+  </span>
+</div>
+<div class="text-muted small" aria-hidden="true">{{ count }} {{ t(k="ui-reviews-label", count=count) }}</div>
+{% endmacro rating_headline %}
+
+
+{# ── product_rating_panel ─────────────────────────────────────────
+   The rating summary card on a product page: overall score, star
+   distribution, and the five sub-dimension averages.
+
+   WHY THE TWO LAYOUTS
+   The panel used to render both charts unconditionally, which produced
+   two problems that compounded each other:
+
+     1. At a low review count the histogram is four empty rows and the
+        sub-scores are five identical bars — a lot of ink, no information.
+     2. The two charts use different scales — the histogram bar is a
+        *share of reviewers* (0–100%), the sub-score bar is a *score out
+        of 5* — yet they were drawn adjacent, same height, same colour.
+        Read as one series, "Durability 4/5" looks like "80% chose Durability".
+
+   So: below `min_reviews` only the headline and sub-score chips render.
+   At or above it both charts appear, each under its own heading and in
+   its own colour, so the scale change is visible.
+
+   distribution — rows of {star, count, pct}, built in handlers/pages/catalog.rs
+   min_reviews  — MIN_REVIEWS_FOR_RATING_BREAKDOWN, passed in as stats_min_reviews
+#}
+{% macro product_rating_panel(stats, distribution, min_reviews) %}
+{% set detailed = stats.review_count >= min_reviews %}
+<div class="fr-panel">
+  <div class="fr-panel-body">
+    {{ self::rating_headline(value=stats.avg_overall, count=stats.review_count) }}
+
+    {% if detailed %}
+      <div class="fr-subhead mt-3">{{ t(k="ui-rating-distribution") }}</div>
+      {% for row in distribution %}
+        <div class="fr-histo-row">
+          <span class="fr-histo-label">{{ row.star }} <i class="fa-solid fa-star text-warning" aria-hidden="true"></i></span>
+          <div class="progress flex-grow-1" style="height:7px" role="progressbar"
+               aria-label="{{ t(k='ui-rating-histogram-row-aria', star=row.star, count=row.count) }}" aria-valuenow="{{ row.pct }}" aria-valuemin="0" aria-valuemax="100">
+            <div class="progress-bar bg-warning" style="width: {{ row.pct }}%"></div>
+          </div>
+          <span class="fr-histo-count">{{ row.count }}</span>
+        </div>
+      {% endfor %}
+
+      {# bar_class differs from the histogram above on purpose: different scale,
+         different colour, so the eye does not read the two blocks as one. #}
+      <div class="fr-subhead mt-3">{{ t(k="ui-scores-by-dimension") }}</div>
+      <div class="row g-2">
+        {{ self::subscore_row(label_key="ui-durability", value=stats.avg_durability, avg=true, cols="col-6", bar_class="bg-primary") }}
+        {{ self::subscore_row(label_key="ui-materials", value=stats.avg_materials, avg=true, cols="col-6", bar_class="bg-primary") }}
+        {{ self::subscore_row(label_key="ui-comfort", value=stats.avg_comfort, avg=true, cols="col-6", bar_class="bg-primary") }}
+        {{ self::subscore_row(label_key="ui-aesthetics", value=stats.avg_aesthetics, avg=true, cols="col-6", bar_class="bg-primary") }}
+        {{ self::subscore_row(label_key="ui-value-for-money", value=stats.avg_value_for_money, avg=true, cols="col-6", bar_class="bg-primary") }}
+      </div>
+    {% else %}
+      <div class="d-flex flex-wrap gap-1 mt-2 pt-2 border-top">
+        {{ self::subscore_chip(label_key="ui-durability", value=stats.avg_durability) }}
+        {{ self::subscore_chip(label_key="ui-materials", value=stats.avg_materials) }}
+        {{ self::subscore_chip(label_key="ui-comfort", value=stats.avg_comfort) }}
+        {{ self::subscore_chip(label_key="ui-aesthetics", value=stats.avg_aesthetics) }}
+        {{ self::subscore_chip(label_key="ui-value", value=stats.avg_value_for_money) }}
+      </div>
+    {% endif %}
+  </div>
+</div>
+{% endmacro product_rating_panel %}
+
+
 {# ── trust_badge ─────────────────────────────────────────────────
    Small trust level badge next to a username.
 #}
 {% macro trust_badge(level) %}
 <span class="badge fr-trust-badge">{{ level }}</span>
 {% endmacro trust_badge %}
-
-
-{# ── category_pill ────────────────────────────────────────────────
-   Small bordered category link pill.
-   extra_class: appended to class (e.g. "fr-link-elevated" in stretched-link contexts)
-#}
-{% macro category_pill(category, extra_class="") %}
-<a href="/forum/{{ category.slug }}" class="fr-category-pill {{ extra_class }}">{{ category.name }}</a>
-{% endmacro category_pill %}
 
 
 {# ── btn_submit ───────────────────────────────────────────────────
@@ -191,28 +423,11 @@
   <input type="password" class="form-control" id="{{ id }}" name="{{ name }}"
          {% if minlength %}minlength="{{ minlength }}"{% endif %}
          required autocomplete="{{ autocomplete }}">
-  <button type="button" class="fr-password-toggle" aria-label="Show password">
+  <button type="button" class="fr-password-toggle" aria-label="{{ t(k='ui-show-password') }}">
     <i class="fa-regular fa-eye"></i>
   </button>
 </div>
 {% endmacro password_field %}
-
-
-{# ── page_header ──────────────────────────────────────────────────
-   Standard admin/mod page title row with optional item count.
-   total:       integer count; if > 0 a sub-line is shown
-   count_label: label after the number, e.g. "total" or "pending"
-#}
-{% macro page_header(title, total=0, count_label="total") %}
-<div class="d-flex align-items-start justify-content-between mb-3">
-  <div>
-    <h4 class="mb-0 fw-semibold">{{ title }}</h4>
-    {% if total > 0 %}
-      <div class="text-muted small mt-1">{{ total }} {{ count_label }}</div>
-    {% endif %}
-  </div>
-</div>
-{% endmacro page_header %}
 
 
 {# ── search_form_header ───────────────────────────────────────────
@@ -221,7 +436,7 @@
    query:       current search value (pre-fills the input)
    placeholder: input placeholder text
 #}
-{% macro search_form_header(action, query="", placeholder="Search…") %}
+{% macro search_form_header(action, query="", placeholder="") %}
 <div class="card-header p-0">
   <form method="get" action="{{ action }}"
         class="adm-filter-row px-3 py-2">
@@ -230,13 +445,14 @@
         <i class="fa-solid fa-magnifying-glass text-muted" style="font-size:.75rem"></i>
       </span>
       <input type="search" class="form-control border-start-0 ps-0" name="q"
-             value="{{ query }}" placeholder="{{ placeholder }}" autocomplete="off">
+             value="{{ query }}" autocomplete="off"
+             placeholder="{% if placeholder %}{{ placeholder }}{% else %}{{ t(k='ui-search') }}…{% endif %}">
     </div>
     <button type="submit" class="btn btn-sm btn-outline-success">
-      <i class="fa-solid fa-magnifying-glass me-1"></i>Search
+      <i class="fa-solid fa-magnifying-glass me-1"></i>{{ t(k="ui-search") }}
     </button>
     {% if query %}
-      <a href="{{ action }}" class="btn btn-sm btn-outline-secondary" title="Clear">
+      <a href="{{ action }}" class="btn btn-sm btn-outline-secondary" title="{{ t(k='ui-clear') }}">
         <i class="fa-solid fa-xmark"></i>
       </a>
     {% endif %}
@@ -255,7 +471,7 @@
 <div class="card-footer d-flex align-items-center justify-content-between gap-3 py-2">
   <span class="text-muted small">
     {{ pagination.total }} {% if pagination.total == 1 %}{{ noun }}{% else %}{% if plural %}{{ plural }}{% else %}{{ noun }}s{% endif %}{% endif %}
-    {% if pagination.total_pages > 1 %}— page {{ pagination.page }} of {{ pagination.total_pages }}{% endif %}
+    {% if pagination.total_pages > 1 %}— {{ t(k="ui-page-x-of-y", page=pagination.page, total=pagination.total_pages) }}{% endif %}
   </span>
   {{ self::paginate(pagination=pagination, base_url=base_url, extra_params=extra_params) }}
 </div>
@@ -276,12 +492,12 @@
 #}
 {% macro paginate(pagination, base_url, extra_params="", nav_class="", list_class="pagination-sm mb-0 flex-wrap gap-0") %}
 {% if pagination.total_pages > 1 %}
-<nav aria-label="Page navigation" class="{{ nav_class }}">
+<nav aria-label="{{ t(k='ui-page-navigation') }}" class="{{ nav_class }}">
   <ul class="pagination {{ list_class }}">
 
     {# ← Prev #}
     <li class="page-item {% if not pagination.has_prev %}disabled{% endif %}">
-      <a class="page-link" href="{{ base_url }}?page={{ pagination.page - 1 }}{{ extra_params }}" aria-label="Previous">
+      <a class="page-link" href="{{ base_url }}?page={{ pagination.page - 1 }}{{ extra_params }}" aria-label="{{ t(k='ui-previous-2') }}">
         <i class="fa-solid fa-chevron-left" aria-hidden="true" style="font-size:.65rem"></i>
       </a>
     </li>
@@ -327,7 +543,7 @@
 
     {# Next → #}
     <li class="page-item {% if not pagination.has_next %}disabled{% endif %}">
-      <a class="page-link" href="{{ base_url }}?page={{ pagination.page + 1 }}{{ extra_params }}" aria-label="Next">
+      <a class="page-link" href="{{ base_url }}?page={{ pagination.page + 1 }}{{ extra_params }}" aria-label="{{ t(k='ui-next-2') }}">
         <i class="fa-solid fa-chevron-right" aria-hidden="true" style="font-size:.65rem"></i>
       </a>
     </li>
@@ -336,3 +552,75 @@
 </nav>
 {% endif %}
 {% endmacro paginate %}
+
+
+{# ── feed_controls ────────────────────────────────────────────────
+   The thread listing's two control axes, rendered as one block but
+   deliberately as two GROUPS with different affordances:
+
+     sort tabs    → reorder the list. Nothing disappears.
+     filter chips → narrow the list. Rows disappear.
+
+   These used to be a single strip of five identical-looking tabs
+   sharing one `?sort=` parameter, which made them mutually exclusive:
+   "unanswered threads, newest first" — the query a contributor most
+   wants — could not be expressed at all, and clicking one control
+   reordered the page while clicking its neighbour emptied it.
+
+   Chips are toggle LINKS, not buttons: when a chip is on, its own
+   href is the URL without that filter. No JavaScript, correct back
+   button, works with scripting off.
+
+   Every href arrives prebuilt from `FeedControlsCtx::build` — the
+   rule for carrying the untouched axis through has one definition in
+   Rust instead of one per theme, and it is unit-tested there.
+
+   Call with:
+     {{ m::feed_controls(controls=feed_controls) }}
+#}
+{% macro feed_controls(controls) %}
+{#- `id="feed"` + the `#feed` on every href below is what stops the page
+    snapping back to the very top on each click. These are real navigations
+    (that is the point — no JS, correct back button), and a navigation without
+    a fragment always lands at scroll 0, so the reader was thrown back above
+    the hero and the category list every time they changed the sort.
+
+    The anchor is HERE, on the controls themselves, rather than on the feed
+    card: the card wrapper is written per theme (sumi and arcade ship their own
+    home.html), so an id there would have to be repeated in every theme and
+    would silently stop working in the one that forgot. This element is
+    rendered by the shared macro, so every theme gets it for free.
+
+    The offset is already handled globally — `_base.css` gives `:target` a
+    scroll-margin-top of the sticky topbar height, so the row lands just under
+    the navbar rather than behind it. -#}
+<div class="fr-feed-controls" id="feed">
+
+  <div class="fr-sort-tabs" role="group" aria-label="{{ t(k='ui-sort-by') }}">
+    {% for tab in controls.sorts %}
+      <a href="{{ tab.href }}#feed"
+         data-feed-key="{{ tab.key }}"
+         class="fr-sort-tab{% if tab.active %} fr-sort-tab--active{% endif %}"
+         {% if tab.active %}aria-current="page"{% endif %}
+         title="{{ t(k=tab.hint_key) }}">
+        <i class="fa-solid {{ tab.icon }} fa-xs" aria-hidden="true"></i>{{ t(k=tab.label_key) }}
+      </a>
+    {% endfor %}
+  </div>
+
+  <div class="fr-filter-chips" role="group" aria-label="{{ t(k='ui-filter-label') }}">
+    <span class="fr-filter-chips__label">{{ t(k="ui-filter-label") }}</span>
+    {% for chip in controls.filters %}
+      <a href="{{ chip.href }}#feed"
+         data-feed-key="{{ chip.key }}"
+         class="fr-filter-chip{% if chip.active %} fr-filter-chip--on{% endif %}"
+         {% if chip.active %}aria-pressed="true"{% else %}aria-pressed="false"{% endif %}
+         title="{% if chip.active %}{{ t(k='ui-clear-filter') }}{% else %}{{ t(k=chip.hint_key) }}{% endif %}">
+        <i class="fa-solid {{ chip.icon }} fa-xs" aria-hidden="true"></i>{{ t(k=chip.label_key) }}
+        {%- if chip.active %}<i class="fa-solid fa-xmark fa-xs fr-filter-chip__clear" aria-hidden="true"></i>{% endif %}
+      </a>
+    {% endfor %}
+  </div>
+
+</div>
+{% endmacro feed_controls %}

@@ -17,6 +17,12 @@ pub struct InMemoryRateLimiter {
     store: Arc<DashMap<String, Window>>,
 }
 
+impl Default for InMemoryRateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl InMemoryRateLimiter {
     pub fn new() -> Self {
         let store: Arc<DashMap<String, Window>> = Arc::new(DashMap::new());
@@ -73,8 +79,8 @@ impl RateLimiter for InMemoryRateLimiter {
     }
 }
 
-// ─── NullRateLimiter — disabled for dev ───────────────────────────────────────
-
+/// Allows everything. Selected when `RATE_LIMIT_ENABLED=false`, which is the
+/// dev profile — never a production one.
 pub struct NullRateLimiter;
 
 #[async_trait]

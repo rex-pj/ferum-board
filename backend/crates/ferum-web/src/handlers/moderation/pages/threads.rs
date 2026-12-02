@@ -14,12 +14,13 @@ use super::super::{require_moderator, ModPageQuery};
 pub async fn threads(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
+    Extension(req_locale): Extension<crate::middleware::locale::RequestLocale>,
     Query(q): Query<ModPageQuery>,
 ) -> Result<impl IntoResponse, PageError> {
     let auth_user = require_page_auth(auth_user)?;
     require_moderator(&auth_user)?;
 
-    let page = q.page.unwrap_or(1).max(1);
+    let page = crate::utils::page_number(q.page).map_err(|_| PageError::NotFound)?;
     let per_page = 20u64;
     let status_filter = q.status.clone().unwrap_or_default();
     let search_query = q.q.clone().unwrap_or_default();
@@ -46,6 +47,11 @@ pub async fn threads(
             author_display_name: t.author_display_name.clone().unwrap_or_default(),
             author_avatar_url: t.author_avatar_url.clone(),
             category_slug: t.category_slug.clone(),
+                is_review: t.category_slug == ferum_application::usecases::category_usecase::REVIEWS_CATEGORY_SLUG,
+                review_overall: None,
+                review_product_image: None,
+                review_product_name: None,
+                review_product_slug: None,
             category_name: t.category_name.clone().unwrap_or_default(),
             reply_count: t.reply_count,
             view_count: t.view_count,
@@ -66,12 +72,15 @@ pub async fn threads(
         .collect();
 
     let mut ctx = Context::new();
-    ctx.insert("site", &site_ctx(&state).await);
-    ctx.insert("current_user", &CurrentUserCtx::from(&auth_user));
+    ctx.insert("site", &site_ctx(&state, &req_locale.locale).await);
+    ctx.insert(
+        "current_user",
+        &crate::handlers::pages::with_viewer_timezone(&state, &auth_user, CurrentUserCtx::from(&auth_user)).await,
+    );
     ctx.insert("threads", &threads_ctx);
     ctx.insert("pagination", &PaginationCtx::simple(page, per_page, total));
     ctx.insert("q", &search_query);
     ctx.insert("status", &status_filter);
 
-    render_admin(&state, "mod/threads.html", &ctx).await
+    render_admin(&state, &req_locale, "mod/threads.html", ctx).await
 }

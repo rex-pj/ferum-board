@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::app_state::AppState;
 use crate::handlers::admin::{render_admin, site_ctx};
-use crate::handlers::pages::{PageError, require_page_auth};
+use crate::handlers::pages::{post_policy_str, view_policy_str, PageError, require_page_auth};
 use crate::middleware::AuthUser;
 use crate::view_models::page_context::{CategoryCtx, CurrentUserCtx, PaginationCtx, QueuePostCtx};
 
@@ -15,12 +15,13 @@ use super::super::{require_moderator, ModPageQuery};
 pub async fn queue(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
+    Extension(req_locale): Extension<crate::middleware::locale::RequestLocale>,
     Query(q): Query<ModPageQuery>,
 ) -> Result<impl IntoResponse, PageError> {
     let auth_user = require_page_auth(auth_user)?;
     require_moderator(&auth_user)?;
 
-    let page = q.page.unwrap_or(1).max(1);
+    let page = crate::utils::page_number(q.page).map_err(|_| PageError::NotFound)?;
     let per_page = 20u64;
     let category_id_str = q.category_id.clone().unwrap_or_default();
     let category_uuid: Option<Uuid> = category_id_str
@@ -36,9 +37,9 @@ pub async fn queue(
     // Batch-fetch author usernames.
     let mut author_names: HashMap<Uuid, String> = HashMap::new();
     for post in &posts {
-        if !author_names.contains_key(&post.author_id) {
+        if let std::collections::hash_map::Entry::Vacant(e) = author_names.entry(post.author_id) {
             if let Ok(Some(u)) = state.user_repo.find_by_id(post.author_id).await {
-                author_names.insert(post.author_id, u.username);
+                e.insert(u.username);
             }
         }
     }
@@ -46,9 +47,9 @@ pub async fn queue(
     // Batch-fetch thread slugs + titles.
     let mut thread_info: HashMap<Uuid, (String, String)> = HashMap::new();
     for post in &posts {
-        if !thread_info.contains_key(&post.thread_id) {
+        if let std::collections::hash_map::Entry::Vacant(e) = thread_info.entry(post.thread_id) {
             if let Ok(Some(t)) = state.thread.threads.find_by_id(post.thread_id).await {
-                thread_info.insert(post.thread_id, (t.slug, t.title));
+                e.insert((t.slug, t.title));
             }
         }
     }
@@ -91,19 +92,24 @@ pub async fn queue(
             description: c.description,
             color: c.color,
             thread_count: 0,
-            view_policy: format!("{:?}", c.view_policy).to_lowercase(),
-            post_policy: format!("{:?}", c.post_policy).to_lowercase(),
+            // The shared helpers, not `{:?}`: Debug yields "membersonly"/"staffonly",
+            // which no template compares against.
+            view_policy: view_policy_str(&c.view_policy),
+            post_policy: post_policy_str(&c.post_policy),
             can_post: false,
         })
         .collect();
 
     let mut ctx = Context::new();
-    ctx.insert("site", &site_ctx(&state).await);
-    ctx.insert("current_user", &CurrentUserCtx::from(&auth_user));
+    ctx.insert("site", &site_ctx(&state, &req_locale.locale).await);
+    ctx.insert(
+        "current_user",
+        &crate::handlers::pages::with_viewer_timezone(&state, &auth_user, CurrentUserCtx::from(&auth_user)).await,
+    );
     ctx.insert("posts", &posts_ctx);
     ctx.insert("pagination", &PaginationCtx::simple(page, per_page, total));
     ctx.insert("categories", &categories_ctx);
     ctx.insert("category_id_filter", &category_id_str);
 
-    render_admin(&state, "mod/queue.html", &ctx).await
+    render_admin(&state, &req_locale, "mod/queue.html", ctx).await
 }

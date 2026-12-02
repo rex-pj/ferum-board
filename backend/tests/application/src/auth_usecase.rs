@@ -47,8 +47,10 @@ async fn register_username_too_short_returns_422() {
         username: "ab".to_string(),
         email: "valid@example.com".to_string(),
         password: "Password1!".to_string(),
+        locale: Default::default(),
     }).await;
-    assert!(matches!(result, Err(AppError::UnprocessableEntity(_))));
+    assert!(matches!(&result, Err(AppError::Invalid { code, .. }) if code == "invalid_username_format"),
+        "expected invalid_username_format, got {result:?}");
 }
 
 #[tokio::test]
@@ -61,8 +63,10 @@ async fn register_password_too_weak_returns_422() {
         username: "validuser".to_string(),
         email: "valid@example.com".to_string(),
         password: "weak".to_string(),
+        locale: Default::default(),
     }).await;
-    assert!(matches!(result, Err(AppError::UnprocessableEntity(_))));
+    assert!(matches!(&result, Err(AppError::Invalid { code, .. }) if code == "password_requirements"),
+        "expected password_requirements, got {result:?}");
 }
 
 #[tokio::test]
@@ -80,6 +84,7 @@ async fn register_email_taken_returns_409() {
         username: "newuser123".to_string(),
         email: "taken@example.com".to_string(),
         password: "Password1!".to_string(),
+        locale: Default::default(),
     }).await;
     assert!(matches!(result, Err(AppError::Conflict(_))));
 }
@@ -99,6 +104,20 @@ async fn register_success_with_email_verification_enqueues_job() {
         let u = created_user.clone();
         move |_| Ok(u.clone())
     });
+    // Registration writes notification-email preferences explicitly, and this
+    // asserts *what* it writes. That written row is the only thing separating a new
+    // account (opted in) from every account that predates the feature (`{}`, and so
+    // silent). If this ever stopped being written, new members would quietly get no
+    // notification email at all.
+    users
+        .expect_upsert_preferences()
+        .withf(move |p| {
+            p.user_id == user_id
+                && ferum_domain::models::EmailNotificationPrefs::from_json(&p.email_notifications)
+                    == ferum_domain::models::EmailNotificationPrefs::OPTED_IN
+        })
+        .times(1)
+        .returning(|_| Ok(()));
 
     let mut roles = MockRoleRepository::new();
     roles.expect_list_default().returning(move || Ok(vec![member_role.clone()]));
@@ -113,7 +132,7 @@ async fn register_success_with_email_verification_enqueues_job() {
     hasher.expect_hash().returning(|_| Ok("$2b$12$hash".to_string()));
 
     let mut tokens = MockTokenService::new();
-    tokens.expect_mint_email_token().returning(|_, _| Ok("verify_token".to_string()));
+    tokens.expect_mint_email_token().returning(|_, _, _| Ok("verify_token".to_string()));
 
     let mut jobs = MockJobQueue::new();
     jobs.expect_enqueue()
@@ -127,6 +146,7 @@ async fn register_success_with_email_verification_enqueues_job() {
         username: "newuser123".to_string(),
         email: "new@example.com".to_string(),
         password: "Password1!".to_string(),
+        locale: Default::default(),
     }).await.is_ok());
 }
 
@@ -147,6 +167,11 @@ async fn register_auto_verify_does_not_enqueue_email_job() {
     });
     users.expect_set_email_verified().returning(|_| Ok(()));
     users.expect_set_trust_level().returning(|_, _| Ok(()));
+    // Written on this path too. Auto-verify means no mail provider is configured
+    // *right now*, which is a runtime state an admin can change from
+    // /admin/settings — so the preference still has to be recorded, or accounts
+    // created while mail was off would be permanently silent once it came back.
+    users.expect_upsert_preferences().times(1).returning(|_| Ok(()));
 
     let mut roles = MockRoleRepository::new();
     roles.expect_list_default().returning(move || Ok(vec![member_role.clone()]));
@@ -168,6 +193,7 @@ async fn register_auto_verify_does_not_enqueue_email_job() {
         username: "newuser123".to_string(),
         email: "new@example.com".to_string(),
         password: "Password1!".to_string(),
+        locale: Default::default(),
     }).await.is_ok());
 }
 
@@ -331,6 +357,14 @@ async fn logout_deletes_refresh_token_from_cache() {
     let user_id = Uuid::new_v4();
     let mut cache = MockCacheService::new();
     cache.expect_del().times(1).returning(|_| Ok(()));
+    // Logout must also bump the session epoch. Dropping the refresh token alone
+    // leaves the already-issued access token working until its own expiry, so
+    // "log out" would not actually end the session for anyone holding the cookie.
+    cache
+        .expect_set()
+        .withf(move |key, _, _| key == format!("user:session_epoch:{user_id}"))
+        .times(1)
+        .returning(|_, _, _| Ok(()));
 
     let uc = build_uc(
         MockUserRepository::new(), MockRoleRepository::new(), MockUserRoleRepository::new(),
@@ -351,7 +385,8 @@ async fn reset_password_weak_new_password_returns_422() {
         token: "token".to_string(),
         new_password: "weak".to_string(),
     }).await;
-    assert!(matches!(result, Err(AppError::UnprocessableEntity(_))));
+    assert!(matches!(&result, Err(AppError::Invalid { code, .. }) if code == "password_requirements"),
+        "expected password_requirements, got {result:?}");
 }
 
 #[tokio::test]
@@ -399,6 +434,16 @@ async fn reset_password_success() {
 
     let mut cache = MockCacheService::new();
     cache.expect_set_nx().returning(|_, _, _| Ok(true));
+    // A reset is normally a response to compromise, so it must also revoke the
+    // access tokens already out there — otherwise the attacker's session keeps
+    // working for up to another full token lifetime after the reset.
+    cache
+        .expect_set()
+        .withf(move |key, _, _| key == format!("user:session_epoch:{user_id}"))
+        .times(1)
+        .returning(|_, _, _| Ok(()));
+    // Asserted on its own in `reset_password_revokes_refresh_tokens`.
+    cache.expect_del_prefix().returning(|_| Ok(()));
 
     let mut hasher = MockPasswordHasher::new();
     hasher.expect_hash().returning(|_| Ok("$2b$12$newhash".to_string()));
@@ -411,6 +456,41 @@ async fn reset_password_success() {
         token: "validtoken".to_string(),
         new_password: "Password1!".to_string(),
     }).await.is_ok());
+}
+
+/// The session epoch only withdraws *access* tokens — it is compared against
+/// `iat`, and a refresh mints a token stamped `now`, which always clears it.
+/// So a reset that does not also drop the refresh keys leaves the attacker able
+/// to mint a fresh access token for the whole refresh lifetime (7 days by
+/// default), which is precisely the access the reset exists to end.
+#[tokio::test]
+async fn reset_password_revokes_refresh_tokens() {
+    let user_id = Uuid::new_v4();
+    let mut tokens = MockTokenService::new();
+    tokens.expect_verify_email_token().returning(move |_, _| Ok(user_id));
+
+    let mut cache = MockCacheService::new();
+    cache.expect_set_nx().returning(|_, _, _| Ok(true));
+    cache.expect_set().returning(|_, _, _| Ok(()));
+    cache
+        .expect_del_prefix()
+        .withf(move |prefix| prefix == format!("refresh:{user_id}:"))
+        .times(1)
+        .returning(|_| Ok(()));
+
+    let mut hasher = MockPasswordHasher::new();
+    hasher.expect_hash().returning(|_| Ok("$2b$12$newhash".to_string()));
+
+    let mut users = MockUserRepository::new();
+    users.expect_set_password_hash().returning(|_, _| Ok(()));
+
+    let uc = build_uc(users, MockRoleRepository::new(), MockUserRoleRepository::new(), hasher, tokens, cache, MockJobQueue::new());
+    uc.reset_password(ResetPasswordCmd {
+        token: "validtoken".to_string(),
+        new_password: "Password1!".to_string(),
+    })
+    .await
+    .unwrap();
 }
 
 // ─── verify_email ──────────────────────────────────────────────────────────

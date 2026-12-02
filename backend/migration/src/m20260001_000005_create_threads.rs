@@ -32,6 +32,8 @@ pub enum Threads {
     DeletedAt,
     DeletedById,
     CustomFields,
+    // Added in m20260001_000027 — links a review thread to the product it reviews.
+    ProductId,
 }
 
 #[derive(Iden)]
@@ -168,9 +170,12 @@ impl MigrationTrait for Migration {
         )
         .await?;
 
+        // Expression must match the search query's expression exactly, or the
+        // index is silently ignored — see `f_unaccent` in migration 000001 and
+        // `plan_threads` in postgres_fts.rs.
         conn.execute_unprepared(
             "CREATE INDEX idx_threads_fts ON threads \
-             USING GIN(to_tsvector('simple', title))",
+             USING GIN(to_tsvector('simple', f_unaccent(title)))",
         )
         .await?;
 
@@ -211,11 +216,18 @@ impl MigrationTrait for Migration {
                                     .is_in(["user", "guest"]),
                             ),
                     )
+                    // NO `DEFAULT CURRENT_DATE`. The repository always supplies
+                    // this from `Utc::now()`, and a default would add a second
+                    // definition of "today" resolving against the session zone.
+                    //
+                    // Unreachable is what makes it dangerous: the first INSERT to
+                    // rely on it (a data fix, an importer) silently takes the
+                    // other clock's date and the dedup window mis-counts. NOT
+                    // NULL fails loudly instead.
                     .col(
                         ColumnDef::new(ThreadViewDedup::LastViewedDate)
                             .date()
-                            .not_null()
-                            .extra("DEFAULT CURRENT_DATE"),
+                            .not_null(),
                     )
                     .col(
                         ColumnDef::new(ThreadViewDedup::TotalViews)

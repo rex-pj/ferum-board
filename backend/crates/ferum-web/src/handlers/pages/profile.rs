@@ -7,12 +7,13 @@ use crate::handlers::admin::site_ctx;
 use crate::middleware::AuthUser;
 use crate::view_models::page_context::{PaginationCtx, UserProfileCtx};
 
-use super::{active_theme, map_threads, nav_categories_ctx, render_with_theme, user_ctx, PageError, PageQuery};
+use super::{active_theme, map_threads, nav_categories_ctx, render_with_theme_in, user_ctx, PageError, PageQuery};
 
 #[tracing::instrument(skip(state, auth_user, q), fields(username))]
 pub async fn user_profile(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
+    Extension(req_locale): Extension<crate::middleware::locale::RequestLocale>,
     Path(username): Path<String>,
     Query(q): Query<PageQuery>,
 ) -> Result<impl IntoResponse, PageError> {
@@ -39,8 +40,7 @@ pub async fn user_profile(
         }
     };
 
-    let page = q.page.unwrap_or(1).max(1);
-    let per_page = q.per_page.unwrap_or(20);
+    let (page, per_page) = crate::utils::paginate(q.page, q.per_page, 20, state.thread.max_page_size().await)?;
     let (threads, total) = state.thread.list_by_author(auth_user.as_ref(), user.id, page, per_page).await?;
 
     let profile = UserProfileCtx {
@@ -70,11 +70,11 @@ pub async fn user_profile(
     let nav_categories = nav_categories_ctx(&state, auth_user.as_ref()).await;
 
     let mut ctx = Context::new();
-    ctx.insert("site", &site_ctx(&state).await);
+    ctx.insert("site", &site_ctx(&state, &req_locale.locale).await);
     ctx.insert("current_user", &user_ctx(&state, auth_user.as_ref()).await);
     ctx.insert("active_theme", &active);
     ctx.insert("profile", &profile);
     ctx.insert("nav_categories", &nav_categories);
 
-    render_with_theme(&state, &active, "user/profile.html", &ctx).await
+    render_with_theme_in(&state, &req_locale, &active, "user/profile.html", ctx).await
 }

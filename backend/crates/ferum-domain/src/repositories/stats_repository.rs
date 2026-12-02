@@ -26,24 +26,40 @@ pub struct StatHistoryPoint {
     pub value: i64,
 }
 
-/// Persistence boundary for analytics queries. Concrete implementation lives in
-/// `ferum-infrastructure` and is built against generated Sea-ORM entities, so a
-/// table/column rename surfaces as a compile error rather than a runtime failure.
+/// Persistence boundary for analytics queries.
+///
+/// **Every method takes `tz`** because a daily metric needs to say whose day.
+/// Bare `CURRENT_DATE` resolves against the session zone, which `initdb` copies
+/// from the host — the same rows then give different DAU on two machines, with
+/// nothing surfacing the difference.
+///
+/// `tz` is an IANA name from `reporting_timezone`, always sent as a **bind
+/// parameter**, never interpolated.
 #[async_trait]
 pub trait StatsRepository: Send + Sync {
     /// Aggregate counts for the dashboard (single round-trip).
-    async fn dashboard_counts(&self) -> Result<DashboardCounts, AppError>;
+    ///
+    /// "Today" means the current calendar day in `tz`.
+    async fn dashboard_counts(&self, tz: &str) -> Result<DashboardCounts, AppError>;
 
     /// Snapshot today's metrics into `daily_stats` (idempotent upsert).
-    async fn flush_daily_stats(&self) -> Result<(), AppError>;
+    ///
+    /// The row is keyed by today's date in `tz`, so changing `tz` changes which
+    /// bucket subsequent flushes land in. Rows already written keep the boundary
+    /// they were written under.
+    async fn flush_daily_stats(&self, tz: &str) -> Result<(), AppError>;
 
     /// Backfill historical `daily_stats` rows from source tables (idempotent).
-    async fn backfill_history(&self) -> Result<(), AppError>;
+    ///
+    /// Only fills gaps (`ON CONFLICT DO NOTHING`), so it will **not** re-bucket
+    /// rows written under a different `tz` — those have to be deleted first.
+    async fn backfill_history(&self, tz: &str) -> Result<(), AppError>;
 
     /// Time-series history for one metric over the last `days` days.
     async fn stats_history(
         &self,
         metric: &str,
         days: i32,
+        tz: &str,
     ) -> Result<Vec<StatHistoryPoint>, AppError>;
 }

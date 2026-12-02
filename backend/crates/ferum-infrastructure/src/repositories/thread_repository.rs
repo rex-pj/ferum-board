@@ -5,11 +5,12 @@ use sea_orm::sea_query::{Alias, Asterisk, Expr, Func, OnConflict, PostgresQueryB
 use sea_orm::*;
 use uuid::Uuid;
 
-use crate::entities::{tags, thread_tags, thread_thumbnails, thread_view_dedup, threads};
+use crate::entities::{sea_orm_active_enums, tags, thread_tags, thread_thumbnails, thread_view_dedup, threads};
 use ferum_application::shared::AppError;
 use ferum_domain::models::thread::{Thread, ThreadStatus};
 use ferum_domain::repositories::thread_repository::{
-    AdminThreadFilter, NewThread, ThreadFilter, ThreadRepository, ThreadSort, UpdateThread,
+    AdminThreadFilter, NewThread, ThreadFeedFilter, ThreadFilter, ThreadRepository, ThreadSort,
+    UpdateThread,
 };
 
 use crate::observability::slow_query_threshold_ms;
@@ -38,9 +39,9 @@ fn entity_to_domain(m: threads::Model) -> Thread {
         title: m.title,
         slug: m.slug,
         status: match m.status {
-            threads::ThreadStatus::Open => ThreadStatus::Open,
-            threads::ThreadStatus::Locked => ThreadStatus::Locked,
-            threads::ThreadStatus::Deleted => ThreadStatus::Deleted,
+            sea_orm_active_enums::ThreadStatus::Open => ThreadStatus::Open,
+            sea_orm_active_enums::ThreadStatus::Locked => ThreadStatus::Locked,
+            sea_orm_active_enums::ThreadStatus::Deleted => ThreadStatus::Deleted,
         },
         is_pinned: m.is_pinned,
         is_solved: m.is_solved,
@@ -114,53 +115,61 @@ fn row_to_domain(row: ThreadRow) -> Thread {
     }
 }
 
-fn domain_status_to_entity(s: &ThreadStatus) -> threads::ThreadStatus {
+fn domain_status_to_entity(s: &ThreadStatus) -> sea_orm_active_enums::ThreadStatus {
     match s {
-        ThreadStatus::Open => threads::ThreadStatus::Open,
-        ThreadStatus::Locked => threads::ThreadStatus::Locked,
-        ThreadStatus::Deleted => threads::ThreadStatus::Deleted,
+        ThreadStatus::Open => sea_orm_active_enums::ThreadStatus::Open,
+        ThreadStatus::Locked => sea_orm_active_enums::ThreadStatus::Locked,
+        ThreadStatus::Deleted => sea_orm_active_enums::ThreadStatus::Deleted,
     }
 }
 
-/// Returns (extra_where_fragment, order_by_clause) for the given ThreadFilter.
-/// `extra_where_fragment` is empty or starts with " AND ".
-fn sort_clauses(filter: &ThreadFilter) -> (&'static str, &'static str) {
-    match filter.sort {
-        ThreadSort::Latest => (
-            "",
-            "ORDER BY t.is_pinned DESC, t.last_post_at DESC NULLS LAST",
-        ),
-        ThreadSort::Newest => (
-            "",
-            "ORDER BY t.is_pinned DESC, t.created_at DESC",
-        ),
-        ThreadSort::Hottest => (
-            "",
-            "ORDER BY t.is_pinned DESC, t.reply_count DESC, t.view_count DESC",
-        ),
-        ThreadSort::Unanswered => (
-            " AND t.reply_count = 0 AND t.status = 'open'",
-            "ORDER BY t.is_pinned DESC, t.created_at DESC",
-        ),
-        ThreadSort::Solved => (
-            " AND t.is_solved = true",
-            "ORDER BY t.is_pinned DESC, t.last_post_at DESC NULLS LAST",
-        ),
+/// The ORDER BY clause. Depends on the sort, and on the filter only to decide
+/// whether pinned threads float.
+///
+/// **Pinned threads lead the default feed and nothing else.** A pin says "read
+/// this first" about the category as a whole; it is not a claim that the thread
+/// is the most discussed one, nor that it is unanswered. Letting `is_pinned`
+/// head every ordering meant a pinned announcement with no replies sat on top of
+/// "most discussed" permanently, and ate a slot in a filtered list the reader
+/// had explicitly narrowed.
+fn order_by_clause(filter: &ThreadFilter) -> &'static str {
+    let pinned_first = filter.filter == ThreadFeedFilter::All
+        && matches!(filter.sort, ThreadSort::Activity | ThreadSort::Newest);
+
+    match (filter.sort, pinned_first) {
+        (ThreadSort::Activity, true) => "ORDER BY t.is_pinned DESC, t.last_post_at DESC NULLS LAST",
+        (ThreadSort::Activity, false) => "ORDER BY t.last_post_at DESC NULLS LAST",
+        (ThreadSort::Newest, true) => "ORDER BY t.is_pinned DESC, t.created_at DESC",
+        (ThreadSort::Newest, false) => "ORDER BY t.created_at DESC",
+        // Never pinned-first: this one is a ranking, and a pin is not a rank.
+        (ThreadSort::MostReplies, _) => "ORDER BY t.reply_count DESC, t.view_count DESC",
     }
 }
 
-/// Returns the extra WHERE condition for count queries from the given ThreadFilter.
-/// Mirrors the `extra_where_fragment` half of `sort_clauses()`, but as a typed sea_query
-/// expression so the COUNT queries don't need raw SQL string concatenation.
-fn sort_condition(filter: &ThreadFilter) -> Option<SimpleExpr> {
-    match filter.sort {
-        ThreadSort::Unanswered => Some(
+/// The extra WHERE fragment for the given filter. Empty, or starts with " AND ".
+///
+/// Must stay semantically identical to [`filter_condition`], which expresses the
+/// same predicate for the COUNT queries — a listing whose total disagrees with
+/// its own rows is worse than either being wrong alone.
+fn filter_fragment(filter: &ThreadFilter) -> &'static str {
+    match filter.filter {
+        ThreadFeedFilter::All => "",
+        ThreadFeedFilter::Unanswered => " AND t.reply_count = 0 AND t.status = 'open'",
+        ThreadFeedFilter::Solved => " AND t.is_solved = true",
+    }
+}
+
+/// The typed sea_query twin of [`filter_fragment`], used by the COUNT queries so
+/// they need no raw SQL string concatenation. Keep the two in step.
+fn filter_condition(filter: &ThreadFilter) -> Option<SimpleExpr> {
+    match filter.filter {
+        ThreadFeedFilter::All => None,
+        ThreadFeedFilter::Unanswered => Some(
             Expr::col(threads::Column::ReplyCount)
                 .eq(0i32)
                 .and(Expr::col(threads::Column::Status).eq(Expr::cust("'open'::thread_status"))),
         ),
-        ThreadSort::Solved => Some(Expr::col(threads::Column::IsSolved).eq(true)),
-        _ => None,
+        ThreadFeedFilter::Solved => Some(Expr::col(threads::Column::IsSolved).eq(true)),
     }
 }
 
@@ -191,6 +200,19 @@ const ENRICHED_SELECT: &str = r#"
         ORDER BY created_at ASC LIMIT 1
     ) p ON true
 "#;
+
+/// Public-feed visibility guard (data queries, alias `t`): a review thread whose
+/// product is still a `draft` must not surface in public listings (home /
+/// category / tag / search). Applied ONLY to public feeds — thread detail,
+/// author-profile and admin queries are left untouched so the author and staff
+/// keep seeing pending-product reviews.
+const HIDE_PENDING_PRODUCT_SQL: &str = " AND (t.product_id IS NULL OR EXISTS (SELECT 1 FROM products pr WHERE pr.id = t.product_id AND pr.status = 'published'))";
+
+/// Same guard for COUNT queries built with the Sea-ORM query builder, where the
+/// threads table is referenced by its real name `threads` (no `t` alias).
+fn hide_pending_product_cond() -> SimpleExpr {
+    Expr::cust("(threads.product_id IS NULL OR EXISTS (SELECT 1 FROM products pr WHERE pr.id = threads.product_id AND pr.status = 'published'))")
+}
 
 #[async_trait]
 impl ThreadRepository for PgThreadRepository {
@@ -232,6 +254,86 @@ impl ThreadRepository for PgThreadRepository {
             .collect())
     }
 
+    async fn list_by_product(
+        &self,
+        product_id: Uuid,
+        limit: u64,
+    ) -> Result<Vec<Thread>, AppError> {
+        let sql = format!(
+            "{ENRICHED_SELECT}
+             WHERE t.product_id = $1 AND t.deleted_at IS NULL
+             ORDER BY t.created_at DESC
+             LIMIT $2"
+        );
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            &sql,
+            [product_id.into(), (limit as i64).into()],
+        );
+        Ok(ThreadRow::find_by_statement(stmt)
+            .all(&self.db)
+            .await?
+            .into_iter()
+            .map(row_to_domain)
+            .collect())
+    }
+
+    async fn list_latest_reviews(&self, limit: u64) -> Result<Vec<Thread>, AppError> {
+        // The inner `DISTINCT ON (product_id)` picks the newest thread for each
+        // product; the outer query then enriches only those winners and orders the
+        // result by recency. Selecting ids first lets ENRICHED_SELECT be reused
+        // verbatim — DISTINCT ON has to sit immediately after SELECT, so applying it
+        // to the enriched query directly would mean string-splicing that constant.
+        //
+        // `(created_at, id)` breaks ties deterministically: two reviews of the same
+        // product posted in the same clock tick would otherwise make the winner —
+        // and therefore the panel — flip between page loads.
+        let sql = format!(
+            "{ENRICHED_SELECT}
+             WHERE t.id IN (
+                 SELECT DISTINCT ON (product_id) id
+                 FROM threads
+                 WHERE product_id IS NOT NULL AND deleted_at IS NULL
+                 ORDER BY product_id, created_at DESC, id DESC
+             )
+             AND t.deleted_at IS NULL{HIDE_PENDING_PRODUCT_SQL}
+             ORDER BY t.created_at DESC, t.id DESC
+             LIMIT $1"
+        );
+        let stmt =
+            Statement::from_sql_and_values(DbBackend::Postgres, &sql, [(limit as i64).into()]);
+        Ok(ThreadRow::find_by_statement(stmt)
+            .all(&self.db)
+            .await?
+            .into_iter()
+            .map(row_to_domain)
+            .collect())
+    }
+
+    async fn find_review_by_author(
+        &self,
+        product_id: Uuid,
+        author_id: Uuid,
+    ) -> Result<Option<Thread>, AppError> {
+        // Matches uq_threads_product_author: same columns, same partial predicate,
+        // so this read and the constraint can never disagree about what counts as
+        // an existing review.
+        let sql = format!(
+            "{ENRICHED_SELECT}
+             WHERE t.product_id = $1 AND t.author_id = $2 AND t.deleted_at IS NULL
+             LIMIT 1"
+        );
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            &sql,
+            [product_id.into(), author_id.into()],
+        );
+        Ok(ThreadRow::find_by_statement(stmt)
+            .one(&self.db)
+            .await?
+            .map(row_to_domain))
+    }
+
     async fn list_by_category(
         &self,
         category_id: Uuid,
@@ -242,11 +344,12 @@ impl ThreadRepository for PgThreadRepository {
     ) -> Result<(Vec<Thread>, u64), AppError> {
         let t0 = std::time::Instant::now();
         let offset = page.saturating_sub(1) * per_page;
-        let (extra_where, order_by) = sort_clauses(filter);
+        let extra_where = filter_fragment(filter);
+        let order_by = order_by_clause(filter);
 
         let data_sql = format!(
             "{ENRICHED_SELECT}
-             WHERE t.category_id = $1 AND t.deleted_at IS NULL{extra_where}
+             WHERE t.category_id = $1 AND t.deleted_at IS NULL{HIDE_PENDING_PRODUCT_SQL}{extra_where}
              {order_by}
              LIMIT $2 OFFSET $3"
         );
@@ -272,8 +375,9 @@ impl ThreadRepository for PgThreadRepository {
                     .from(threads::Entity)
                     .and_where(Expr::col(threads::Column::CategoryId).eq(category_id))
                     .and_where(Expr::col(threads::Column::DeletedAt).is_null())
+                    .and_where(hide_pending_product_cond())
                     .to_owned();
-                if let Some(cond) = sort_condition(filter) {
+                if let Some(cond) = filter_condition(filter) {
                     count_q.and_where(cond);
                 }
                 let (count_sql, count_vals) = count_q.build(PostgresQueryBuilder);
@@ -283,7 +387,7 @@ impl ThreadRepository for PgThreadRepository {
                     count_vals,
                 );
                 let (count_result, rows) = tokio::try_join!(
-                    self.db.query_one(count_stmt),
+                    self.db.query_one_raw(count_stmt),
                     ThreadRow::find_by_statement(data_stmt).all(&self.db),
                 )?;
                 let total = count_result
@@ -312,7 +416,8 @@ impl ThreadRepository for PgThreadRepository {
         }
         let t0 = std::time::Instant::now();
         let offset = page.saturating_sub(1) * per_page;
-        let (extra_where, order_by) = sort_clauses(filter);
+        let extra_where = filter_fragment(filter);
+        let order_by = order_by_clause(filter);
 
         // Build $1, $2, ... placeholders for the IN clause
         let placeholders: Vec<String> = (1..=category_ids.len()).map(|i| format!("${i}")).collect();
@@ -324,7 +429,7 @@ impl ThreadRepository for PgThreadRepository {
 
         let data_sql = format!(
             "{ENRICHED_SELECT}
-             WHERE t.category_id IN ({in_clause}) AND t.deleted_at IS NULL{extra_where}
+             WHERE t.category_id IN ({in_clause}) AND t.deleted_at IS NULL{HIDE_PENDING_PRODUCT_SQL}{extra_where}
              {order_by}
              LIMIT ${limit_pos} OFFSET ${offset_pos}"
         );
@@ -349,8 +454,9 @@ impl ThreadRepository for PgThreadRepository {
                             .is_in(category_ids.to_vec()),
                     )
                     .and_where(Expr::col(threads::Column::DeletedAt).is_null())
+                    .and_where(hide_pending_product_cond())
                     .to_owned();
-                if let Some(cond) = sort_condition(filter) {
+                if let Some(cond) = filter_condition(filter) {
                     count_q.and_where(cond);
                 }
                 let (count_sql, count_vals) = count_q.build(PostgresQueryBuilder);
@@ -360,7 +466,7 @@ impl ThreadRepository for PgThreadRepository {
                     count_vals,
                 );
                 let (count_result, rows) = tokio::try_join!(
-                    self.db.query_one(count_stmt),
+                    self.db.query_one_raw(count_stmt),
                     ThreadRow::find_by_statement(data_stmt).all(&self.db),
                 )?;
                 let total = count_result
@@ -434,7 +540,8 @@ impl ThreadRepository for PgThreadRepository {
     ) -> Result<(Vec<Thread>, u64), AppError> {
         let t0 = std::time::Instant::now();
         let offset = page.saturating_sub(1) * per_page;
-        let (extra_where, order_by) = sort_clauses(filter);
+        let extra_where = filter_fragment(filter);
+        let order_by = order_by_clause(filter);
 
         let cat_filter = if category_ids.is_empty() {
             String::new()
@@ -462,19 +569,20 @@ impl ThreadRepository for PgThreadRepository {
             )
             .and_where(Expr::col((tags::Entity, tags::Column::Slug)).eq(tag_slug))
             .and_where(Expr::col(threads::Column::DeletedAt).is_null())
+            .and_where(hide_pending_product_cond())
             .to_owned();
         if !category_ids.is_empty() {
             count_q.and_where(
                 Expr::col(threads::Column::CategoryId).is_in(category_ids.to_vec()),
             );
         }
-        if let Some(cond) = sort_condition(filter) {
+        if let Some(cond) = filter_condition(filter) {
             count_q.and_where(cond);
         }
         let (count_sql, count_vals) = count_q.build(PostgresQueryBuilder);
         let count_result = self
             .db
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
                 count_sql,
                 count_vals,
@@ -488,7 +596,7 @@ impl ThreadRepository for PgThreadRepository {
             "{ENRICHED_SELECT}
              JOIN thread_tags ttg ON ttg.thread_id = t.id
              JOIN tags tg ON tg.id = ttg.tag_id
-             WHERE tg.slug = $1 AND t.deleted_at IS NULL {cat_filter}{extra_where}
+             WHERE tg.slug = $1 AND t.deleted_at IS NULL{HIDE_PENDING_PRODUCT_SQL} {cat_filter}{extra_where}
              {order_by}
              LIMIT ${limit_pos} OFFSET ${offset_pos}"
         );
@@ -514,6 +622,7 @@ impl ThreadRepository for PgThreadRepository {
             author_id: Set(cmd.author_id),
             title: Set(cmd.title),
             slug: Set(cmd.slug),
+            product_id: Set(cmd.product_id),
             ..Default::default()
         };
         let inserted = model.insert(&self.db).await?;
@@ -576,6 +685,13 @@ impl ThreadRepository for PgThreadRepository {
         viewer_type: &str,
     ) -> Result<bool, AppError> {
         let now = Utc::now().fixed_offset();
+        // The single writer of `last_viewed_date`. The column has no database
+        // default on purpose — a `DEFAULT CURRENT_DATE` would add a second
+        // definition of "today" resolving against the session zone.
+        //
+        // UTC, not the reporting timezone: this is a dedup window nothing
+        // displays, and using an admin-editable zone would let a viewer's window
+        // reopen on the day it changes.
         let today = Utc::now().date_naive();
 
         // Step 1: fresh INSERT (first-time viewer).
@@ -598,7 +714,7 @@ impl ThreadRepository for PgThreadRepository {
         )
         .build(DbBackend::Postgres);
 
-        let inserted = self.db.execute(insert_stmt).await?;
+        let inserted = self.db.execute_raw(insert_stmt).await?;
 
         if inserted.rows_affected() > 0 {
             return Ok(true); // brand-new viewer
@@ -730,7 +846,11 @@ impl ThreadRepository for PgThreadRepository {
             pos += 1;
         }
         if let Some(to) = filter.created_to {
-            where_parts.push(format!("t.created_at <= ${pos}"));
+            // `<`, not `<=`: `created_to` is the start of the day AFTER the one
+            // the admin picked, so the range is half-open. An inclusive compare
+            // here would pull in everything that happened at exactly midnight
+            // and double-count it against the next period.
+            where_parts.push(format!("t.created_at < ${pos}"));
             values.push(to.into());
             pos += 1;
         }
@@ -741,10 +861,16 @@ impl ThreadRepository for PgThreadRepository {
             format!("WHERE {}", where_parts.join(" AND "))
         };
 
+        // Exhaustive on purpose — no `_` arm. The admin list has no feed filter
+        // axis, so it reuses the ordering only; keeping pinned-first here is
+        // right because this is a management view, where pins are the rows an
+        // admin most often came to act on.
         let order_by = match filter.sort {
+            ThreadSort::Activity => "ORDER BY t.is_pinned DESC, t.last_post_at DESC NULLS LAST",
             ThreadSort::Newest => "ORDER BY t.is_pinned DESC, t.created_at DESC",
-            ThreadSort::Hottest => "ORDER BY t.is_pinned DESC, t.reply_count DESC, t.view_count DESC",
-            _ => "ORDER BY t.is_pinned DESC, t.last_post_at DESC NULLS LAST",
+            ThreadSort::MostReplies => {
+                "ORDER BY t.is_pinned DESC, t.reply_count DESC, t.view_count DESC"
+            }
         };
 
         let limit_pos = pos;
@@ -769,7 +895,7 @@ impl ThreadRepository for PgThreadRepository {
         // Run COUNT and data fetch concurrently — each uses a separate pool connection
         // so neither blocks the other, halving the wall-clock time for this query pair.
         let (count_result, rows) = tokio::try_join!(
-            self.db.query_one(count_stmt),
+            self.db.query_one_raw(count_stmt),
             ThreadRow::find_by_statement(data_stmt).all(&self.db),
         )?;
 
@@ -828,7 +954,7 @@ impl ThreadRepository for PgThreadRepository {
                        WHERE thread_id = t.id AND is_deleted = false
                        ORDER BY created_at ASC LIMIT 1
                    ) p ON true
-                   WHERE t.category_id IN ({in_clause}) AND t.deleted_at IS NULL
+                   WHERE t.category_id IN ({in_clause}) AND t.deleted_at IS NULL{HIDE_PENDING_PRODUCT_SQL}
                ) ranked
                WHERE rn <= ${limit_pos}
                ORDER BY category_id, is_pinned DESC, last_post_at DESC NULLS LAST"#

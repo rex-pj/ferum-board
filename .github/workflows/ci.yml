@@ -1,0 +1,336 @@
+name: CI
+
+# Four jobs: test (×2 timezones) and lint gate `image`, which gates `release`.
+#
+# Deploying lives in this file rather than in a separate workflow keyed on
+# `workflow_run`. It was the latter, and it never once fired: GitHub only triggers
+# `workflow_run` (and only offers `workflow_dispatch`) for a workflow file that
+# exists on the DEFAULT branch, which here is `main` — and `main` carries no
+# workflows at all. A `push` event, by contrast, runs the file from the branch
+# that was pushed, so keeping it here means it works from `develop` without
+# anything having to land on `main` first.
+#
+# The reason it was split out originally still holds and is handled by the `if:`
+# on `image`: CI also runs on `pull_request`, where deploying would be wrong. A PR
+# does not raise a `push` event on `develop`, so the guard is exact — and
+# `release` needs no `if:` of its own, since a skipped `image` skips it too.
+#
+# The operational runbook, and every failure mode this pipeline has actually hit,
+# is docs/deployment.md.
+on:
+  push:
+    branches: [develop]
+  pull_request:
+
+env:
+  # Deployment configuration is split across three places, and the split is by
+  # what each value IS, not by convenience:
+  #
+  #   secrets  — GCP_PROJECT, VM_NAME. Identify the deployment. Masked in logs.
+  #   vars     — region, zone, registry names. Generic; a wrong one should be
+  #              readable in the log rather than shown as ***.
+  #   defaults — the `|| '…'` below, so a fork sets two secrets and nothing else.
+  #
+  # The identifying pair CANNOT live here: GitHub allows the `secrets` context in
+  # job-level `env:` only, never at workflow level. They are declared in each of
+  # the two jobs that needs them, which is why that repetition is not an
+  # oversight to tidy away.
+  #
+  # Masking has a real cost, accepted deliberately: a wrong project ID appears in
+  # the log as *** — including inside the registry path — so a misconfiguration
+  # is diagnosed from the guard step's message rather than by reading the value.
+  GCP_REGION: ${{ vars.GCP_REGION || 'us-central1' }}
+  GCP_ZONE: ${{ vars.GCP_ZONE || 'us-central1-a' }}
+  REPOSITORY: ${{ vars.AR_REPOSITORY || 'ferum' }}
+  IMAGE_NAME: ${{ vars.IMAGE_NAME || 'ferum-board' }}
+
+  CARGO_TERM_COLOR: always
+  # Fail fast on warnings everywhere, not just the clippy job.
+  #
+  # The link-arg belongs here rather than in backend/.cargo/config.toml because
+  # setting RUSTFLAGS at all makes cargo IGNORE `target.<triple>.rustflags`
+  # outright — the sources are first-match, not merged. The config file's
+  # `-fuse-ld=mold` is therefore dead in CI, and the linker step below would be
+  # installing a linker nothing invokes. `linker = "clang"` is a separate config
+  # key and is unaffected, so it still comes from the file.
+  RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=mold"
+
+jobs:
+  # ─── Test suite, run twice under different timezones ────────────────────────
+  #
+  # The matrix is the point of this job, not incidental. The suite used to run
+  # only on developer machines, where everyone happened to share one zone, so a
+  # date bug that depended on the ambient TZ could not be observed. `backend/
+  # .cargo/config.toml` sets TZ=UTC as a non-forced default; the `tz` value here
+  # is exported into the environment, which takes precedence over it.
+  #
+  # Asia/Kathmandu is the second leg for a purely technical reason, not because
+  # of where anyone deploys: it is UTC+05:45, so its offset is not a whole number
+  # of hours. That breaks code which truncates instead of converting — a class of
+  # bug a whole-hour zone lets through. No DST, so the leg is also deterministic
+  # year-round.
+  test:
+    name: test (TZ=${{ matrix.tz }})
+    runs-on: ubuntu-latest
+    strategy:
+      # Both legs must report. Cancelling the sibling on first failure hides
+      # whether a failure is timezone-dependent, which is the one thing this
+      # matrix exists to tell us.
+      fail-fast: false
+      matrix:
+        tz: [UTC, Asia/Kathmandu]
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: forum
+          POSTGRES_PASSWORD: forum
+          POSTGRES_DB: forum_test
+        ports:
+          - 5432:5432
+        # The suite provisions throwaway databases from a template, so it needs
+        # a server that is actually accepting connections before the first test.
+        options: >-
+          --health-cmd "pg_isready -U forum"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      TZ: ${{ matrix.tz }}
+      # tests/infrastructure/src/common.rs refuses to run against a non-local
+      # host, so this must stay localhost — the service port is mapped onto it.
+      TEST_DATABASE_URL: postgresql://forum:forum@localhost:5432/forum_test
+      DATABASE_URL: postgresql://forum:forum@localhost:5432/forum_test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      # backend/.cargo/config.toml pins the Linux linker to clang; the workflow
+      # RUSTFLAGS above supplies `-fuse-ld=mold`. Without these the link step
+      # fails outright, so they are a build requirement here rather than an
+      # optimisation.
+      - name: Install linker toolchain (clang + mold)
+        run: sudo apt-get update && sudo apt-get install -y clang mold
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+          # Two matrix legs share a target dir otherwise; the TZ does not change
+          # the artifacts, but keying them apart avoids cross-leg cache races.
+          key: ${{ matrix.tz }}
+
+      - name: Confirm the timezone actually took effect
+        # Cheap, but it is the assumption the whole matrix rests on. If TZ were
+        # silently ignored, both legs would pass identically and prove nothing.
+        run: |
+          echo "TZ env var : $TZ"
+          echo "date says  : $(date)"
+          echo "UTC is     : $(date -u)"
+
+      - name: Test
+        working-directory: backend
+        # --workspace is MANDATORY. `default-members` is set to ferum-web, so a
+        # bare `cargo test` runs that crate's single unit test and reports "ok"
+        # while running none of the real suites. See CLAUDE.md.
+        run: cargo test --workspace
+
+  # ─── Lints ──────────────────────────────────────────────────────────────────
+  # Split from `test` so it runs once rather than per-timezone: clippy output
+  # does not depend on TZ, and linting twice only slows the pipeline.
+  lint:
+    name: clippy + machete
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install linker toolchain (clang + mold)
+        run: sudo apt-get update && sudo apt-get install -y clang mold
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+          key: lint
+
+      - name: Clippy
+        working-directory: backend
+        # Same --workspace trap as above: without it this lints one crate and
+        # exits 0. That is how ~60 warnings once accumulated unnoticed.
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Install cargo-machete
+        run: cargo install cargo-machete --locked
+        env:
+          # Drop the workflow RUSTFLAGS for this step only. `-D warnings` would
+          # otherwise apply to cargo-machete and its whole dependency tree, so a
+          # new lint in a floating `stable` toolchain could fail this job over
+          # warnings in third-party code this repo does not own.
+          RUSTFLAGS: ""
+
+      - name: Unused dependencies
+        working-directory: backend
+        run: cargo machete
+
+  # ─── Build and publish the image ────────────────────────────────────────────
+  # Runs only for a push to `develop` that passed BOTH jobs above. `needs` waits
+  # for every leg of the test matrix, and `fail-fast: false` does not weaken that
+  # — a failed leg leaves the dependency unsatisfied and this job is skipped.
+  #
+  # SPLIT FROM `release` DELIBERATELY. They were one job, and every VM-side
+  # misconfiguration — a missing sudoers entry, an unset OS Login flag — cost a
+  # full image rebuild to retry, because "Re-run failed jobs" restarts the whole
+  # job. Separated, a failed `release` re-runs in about a minute against the image
+  # this job already published; `image` is skipped because it succeeded.
+  image:
+    name: build + push image
+    needs: [test, lint]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      # Required by Workload Identity Federation: the job mints a short-lived
+      # OIDC token instead of holding a service-account key in secrets.
+      id-token: write
+
+    # See the workflow-level `env:` for why this is here and not there.
+    env:
+      GCP_PROJECT: ${{ secrets.GCP_PROJECT }}
+
+    steps:
+      # An unset secret interpolates to the empty string, so without this the
+      # image is pushed to `-docker.pkg.dev//ferum/…` and the failure arrives
+      # from the registry as a malformed-reference error saying nothing about
+      # configuration. Worse with secrets than with variables: the bad value is
+      # masked, so the log cannot be read to work out what happened. A fork that
+      # has not read the runbook should be told what to set, here, in one line.
+      - name: Check deployment secrets are configured
+        run: |
+          [ -n "$GCP_PROJECT" ] && exit 0
+          echo "::error::Repository secret GCP_PROJECT is not set."
+          echo "Settings → Secrets and variables → Actions → Secrets."
+          echo "See docs/deployment.md, Phase B."
+          exit 1
+
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker ${{ env.GCP_REGION }}-docker.pkg.dev --quiet
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          # The repository ROOT, not backend/: the runtime stage copies frontend/
+          # and locales/ as well as the binary.
+          context: .
+          file: ./Dockerfile
+          push: true
+          build-args: |
+            FEATURES=r2
+          # Two tags: the SHA is what the VM actually pulls (immutable, so a
+          # rollback is just re-deploying an older tag), and `latest` is a
+          # convenience pointer for manual work on the box.
+          tags: |
+            ${{ env.GCP_REGION }}-docker.pkg.dev/${{ env.GCP_PROJECT }}/${{ env.REPOSITORY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+            ${{ env.GCP_REGION }}-docker.pkg.dev/${{ env.GCP_PROJECT }}/${{ env.REPOSITORY }}/${{ env.IMAGE_NAME }}:latest
+          # This is what makes the Dockerfile's cargo-chef split pay off: hosted
+          # runners start with an empty layer store, so without an imported cache
+          # the cooked dependency layer is rebuilt every run and the split buys
+          # nothing. mode=max because that layer is an intermediate stage, which
+          # the default `min` does not export.
+          #
+          # Registry rather than type=gha: the GitHub cache is capped at 10 GB per
+          # repository with LRU eviction, and a cooked Rust dependency tree is
+          # large enough that a couple of other workflows can quietly evict it —
+          # producing a pipeline that is fast or slow depending on what else ran.
+          # Artifact Registry is already in this deployment and has no such cap.
+          cache-from: type=registry,ref=${{ env.GCP_REGION }}-docker.pkg.dev/${{ env.GCP_PROJECT }}/${{ env.REPOSITORY }}/${{ env.IMAGE_NAME }}:buildcache
+          cache-to: type=registry,ref=${{ env.GCP_REGION }}-docker.pkg.dev/${{ env.GCP_PROJECT }}/${{ env.REPOSITORY }}/${{ env.IMAGE_NAME }}:buildcache,mode=max
+
+  # ─── Roll the VM onto the new image ─────────────────────────────────────────
+  # No image build here, so a retry is one ssh round trip. There is no
+  # `workflow_dispatch` for a manual re-deploy: it would require this file on the
+  # default branch, which is the exact dependency this arrangement removes.
+  # Rollback is `sudo ferum-deploy <older-sha>` on the box — see docs/deployment.md.
+  release:
+    name: release (develop → GCE)
+    needs: [image]
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    # As in `image` — the `secrets` context is job-level only.
+    env:
+      GCP_PROJECT: ${{ secrets.GCP_PROJECT }}
+      VM_NAME: ${{ secrets.VM_NAME }}
+
+    steps:
+      - name: Check deployment secrets are configured
+        run: |
+          [ -n "$VM_NAME" ] && exit 0
+          echo "::error::Repository secret VM_NAME is not set."
+          echo "Settings → Secrets and variables → Actions → Secrets."
+          exit 1
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      # One pinned script, one ssh session. This account holds
+      # `roles/compute.osLogin` (no sudo of its own) plus a single sudoers entry
+      # naming /usr/local/sbin/ferum-deploy and nothing else, so the commit SHA
+      # below is the only thing it gets to decide — and the script validates even
+      # that. Source and rationale: deploy/ferum-deploy in this repository.
+      #
+      # Two shapes that look equivalent and are not:
+      #   * `roles/compute.osAdminLogin` + `sudo docker compose` — osAdminLogin
+      #     grants passwordless sudo outright, so the `sudo` in the command is
+      #     cosmetic; CI is root either way.
+      #   * dropping sudo and putting the account in the `docker` group — the
+      #     group is root-equivalent by design (`docker run -v /:/host
+      #     --privileged`), so this trades the same privilege for less audit.
+      #
+      # The readiness wait used to be a second step here, with the retry loop
+      # written as escaped bash inside YAML and a second sudo-able script behind
+      # it just to print logs. It lives in ferum-deploy now: same behaviour, one
+      # ssh handshake, and a loop that can be read and run on the box.
+      #
+      # --quiet suppresses the "create /home/runner/.ssh?" prompt. gcloud picked
+      # the default itself on a non-tty last time, but that is not contractual.
+      - name: Deploy to VM
+        run: |
+          gcloud compute ssh ${{ env.VM_NAME }} \
+            --zone=${{ env.GCP_ZONE }} \
+            --project=${{ env.GCP_PROJECT }} \
+            --tunnel-through-iap \
+            --quiet \
+            --command="sudo /usr/local/sbin/ferum-deploy ${{ github.sha }}"

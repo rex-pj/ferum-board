@@ -1,5 +1,5 @@
 use axum::extract::{Extension, Path, Query, State};
-use axum::response::{IntoResponse, Redirect};
+use axum::response::IntoResponse;
 use serde::Deserialize;
 use tera::Context;
 
@@ -8,22 +8,28 @@ use crate::handlers::admin::site_ctx;
 use crate::middleware::AuthUser;
 use crate::view_models::page_context::{CategoryCtx, TagCtx};
 use ferum_application::permission::PermissionChecker;
+use ferum_domain::models::product::ProductStatus;
 
-use super::{active_theme, nav_categories_ctx, post_policy_str, view_policy_str, render_with_theme, user_ctx, PageError};
+use super::{active_theme, login_redirect, nav_categories_ctx, post_policy_str, view_policy_str, render_with_theme_in, user_ctx, PageError};
 
 #[derive(Deserialize)]
 pub struct NewThreadQuery {
     pub category_id: Option<String>,
+    /// When set (e.g. arriving from a product page's "Write a review"), the
+    /// picker is pre-filled and locked to this product, and the rating block
+    /// is revealed immediately.
+    pub product: Option<String>,
 }
 
 pub async fn new_thread(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
+    Extension(req_locale): Extension<crate::middleware::locale::RequestLocale>,
     Query(q): Query<NewThreadQuery>,
 ) -> Result<impl IntoResponse, PageError> {
     let auth_user = match auth_user {
         Some(u) => u,
-        None => return Ok(Redirect::to("/login?next=/new-thread").into_response()),
+        None => return Ok(login_redirect("/new-thread")),
     };
 
     let categories = state.category.list_visible(Some(&auth_user)).await?;
@@ -47,19 +53,37 @@ pub async fn new_thread(
         .collect();
 
     let can_upload_thumbnail = PermissionChecker::can_upload(&auth_user).is_ok();
+    // Eligible to propose a brand-new catalog product (lands as draft for review).
+    let can_submit_product = PermissionChecker::can_submit_products(&auth_user).is_ok();
+
+    // Resolve an optional ?product=slug into a locked preselection. A missing or
+    // unpublished product simply falls back to the normal (unlocked) picker.
+    let preselected_product = match q.product.as_deref().filter(|s| !s.is_empty()) {
+        Some(slug) => match state.product.get_by_slug(slug).await {
+            Ok(p) if p.status == ProductStatus::Published => Some(serde_json::json!({
+                "id": p.id.to_string(),
+                "slug": p.slug,
+                "name": p.name,
+            })),
+            _ => None,
+        },
+        None => None,
+    };
 
     let active = active_theme(&state).await;
     let nav_categories = nav_categories_ctx(&state, Some(&auth_user)).await;
     let mut ctx = Context::new();
-    ctx.insert("site", &site_ctx(&state).await);
+    ctx.insert("site", &site_ctx(&state, &req_locale.locale).await);
     ctx.insert("current_user", &user_ctx(&state, Some(&auth_user)).await);
     ctx.insert("active_theme", &active);
     ctx.insert("categories", &categories_ctx);
     ctx.insert("preselected_category", &q.category_id.unwrap_or_default());
+    ctx.insert("preselected_product", &preselected_product);
     ctx.insert("nav_categories", &nav_categories);
     ctx.insert("can_upload_thumbnail", &can_upload_thumbnail);
+    ctx.insert("can_submit_product", &can_submit_product);
 
-    render_with_theme(&state, &active, "app/new_thread.html", &ctx)
+    render_with_theme_in(&state, &req_locale, &active, "app/new_thread.html", ctx)
         .await
         .map(IntoResponse::into_response)
 }
@@ -67,11 +91,12 @@ pub async fn new_thread(
 pub async fn edit_thread(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
+    Extension(req_locale): Extension<crate::middleware::locale::RequestLocale>,
     Path(slug): Path<String>,
 ) -> Result<impl IntoResponse, PageError> {
     let auth_user = match auth_user {
         Some(u) => u,
-        None => return Ok(Redirect::to(&format!("/login?next=/edit-thread/{slug}")).into_response()),
+        None => return Ok(login_redirect(&format!("/edit-thread/{slug}"))),
     };
 
     let thread = state
@@ -120,14 +145,19 @@ pub async fn edit_thread(
         .collect();
 
     let can_upload_thumbnail = PermissionChecker::can_upload(&auth_user).is_ok();
+    // Scoped to the thread's CURRENT category, matching what `move_to` enforces —
+    // a category-scoped moderator may move threads out of their own categories only.
+    let can_move = PermissionChecker::can_move(&auth_user, thread.category_id).is_ok();
 
     let active = active_theme(&state).await;
     let nav_categories = nav_categories_ctx(&state, Some(&auth_user)).await;
     let mut ctx = Context::new();
-    ctx.insert("site", &site_ctx(&state).await);
+    ctx.insert("site", &site_ctx(&state, &req_locale.locale).await);
     ctx.insert("current_user", &user_ctx(&state, Some(&auth_user)).await);
     ctx.insert("active_theme", &active);
-    ctx.insert("thread_id", &thread.id.to_string());
+    // No `thread_id`: /api/threads/* identifies threads by slug, so the edit
+    // page has no use for the UUID and exposing it would only invite a template
+    // to reach for the wrong one.
     ctx.insert("thread_slug", &thread.slug);
     ctx.insert("thread_title", &thread.title);
     ctx.insert("thread_category_id", &thread.category_id.to_string());
@@ -137,8 +167,9 @@ pub async fn edit_thread(
     ctx.insert("categories", &categories_ctx);
     ctx.insert("nav_categories", &nav_categories);
     ctx.insert("can_upload_thumbnail", &can_upload_thumbnail);
+    ctx.insert("can_move", &can_move);
 
-    render_with_theme(&state, &active, "app/edit_thread.html", &ctx)
+    render_with_theme_in(&state, &req_locale, &active, "app/edit_thread.html", ctx)
         .await
         .map(IntoResponse::into_response)
 }

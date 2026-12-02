@@ -51,9 +51,15 @@ impl UserRoleAssignment {
 // ── Permission key constants ──────────────────────────────────────────────────
 pub mod perm {
     // Content
+    //
+    // NOT here, and deliberately: `thread.edit_own` and `thread.delete_own`.
+    // Editing or deleting your own thread is gated by authorship — the edit
+    // window for the former, `require_author_or_mod` for the latter — and never
+    // by an RBAC grant. They existed as keys for a long time without a single
+    // call site, so revoking them in /admin/permissions did nothing at all. A
+    // permission that cannot be enforced is worse than no permission, because
+    // the panel promises a control that is not there.
     pub const THREAD_CREATE: &str = "thread.create";
-    pub const THREAD_EDIT_OWN: &str = "thread.edit_own";
-    pub const THREAD_DELETE_OWN: &str = "thread.delete_own";
     pub const THREAD_EDIT_ANY: &str = "thread.edit_any";
     pub const THREAD_DELETE_ANY: &str = "thread.delete_any";
     pub const THREAD_PIN: &str = "thread.pin";
@@ -67,8 +73,14 @@ pub mod perm {
 
     pub const REACTION_ADD: &str = "reaction.add";
     pub const FILE_UPLOAD: &str = "file.upload";
-    pub const LINK_EMBED: &str = "link.embed";
+    // `link.embed` was removed for the same reason: no markdown, sanitiser or
+    // post path has ever consulted it.
     pub const TAG_CREATE: &str = "tag.create";
+
+    // Catalog (furniture review) — curation of the product/material catalog.
+    pub const PRODUCT_MANAGE: &str = "product.manage";
+    // Crowd-sourced: propose a product (lands as draft, admin publishes).
+    pub const PRODUCT_SUBMIT: &str = "product.submit";
 
     // Moderation
     pub const REPORT_CREATE: &str = "report.create";
@@ -85,4 +97,163 @@ pub mod perm {
     pub const ADMIN_CONFIG: &str = "admin.config";
     pub const ADMIN_WEBHOOKS: &str = "admin.webhooks";
     pub const ADMIN_PLUGINS: &str = "admin.plugins";
+    /// Manage installed languages: enable/disable, set the site default, and
+    /// (later) upload language packs and override individual strings.
+    ///
+    /// Its own key rather than reusing `admin.config`, so a translator can be
+    /// given language access without also handing them SMTP settings and
+    /// registration controls.
+    pub const ADMIN_LANGUAGES: &str = "admin.languages";
+    /// Edit the subject and body of transactional emails, per locale.
+    ///
+    /// Separate from `admin.config` for the same reason as `admin.languages`:
+    /// the person who writes the copy does not need the SMTP credentials sitting
+    /// on the settings page next to it.
+    pub const ADMIN_EMAIL_TEMPLATES: &str = "admin.email_templates";
+}
+
+// ── System role / permission definitions ──────────────────────────────────────
+//
+// Single source of truth for what a permission is. The seeder reads these, so
+// adding one is a `perm::` const plus an entry below — no migration, and no SQL
+// literal that could drift from the key the checker uses.
+//
+// `min_trust` is the trust gate, not the grant; default grants live in
+// `SystemRoleDef::grants` and apply only at first creation.
+
+/// One permission row, as the system defines it.
+pub struct PermissionDef {
+    pub key: &'static str,
+    pub description: &'static str,
+    pub group_name: &'static str,
+    pub min_trust: TrustLevel,
+}
+
+/// Which permissions a system role holds on a fresh install.
+pub enum RoleGrants {
+    /// Every permission that exists, including ones added in later versions.
+    All,
+    List(&'static [&'static str]),
+}
+
+/// A non-deletable role the system guarantees exists.
+pub struct SystemRoleDef {
+    pub slug: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub color: &'static str,
+    /// Assigned automatically to new registrations.
+    pub is_default: bool,
+    pub position: i32,
+    pub grants: RoleGrants,
+}
+
+/// Authoritative permission catalogue; `PgSystemSeedService` writes the table
+/// from it every startup, so **adding a permission needs no migration**.
+///
+/// `min_trust` is seeded but **not enforced generically** — each use case names
+/// its own floor, so where they disagree the use case wins. That is why
+/// `/admin/permissions` renders these read-only.
+pub const PERMISSIONS: &[PermissionDef] = &[
+    // ── Content ──────────────────────────────────────────────────────────────
+    PermissionDef { key: perm::THREAD_CREATE,     description: "Create new threads",                  group_name: "content", min_trust: TrustLevel::Basic },
+    PermissionDef { key: perm::THREAD_EDIT_ANY,   description: "Edit any thread title",               group_name: "content", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::THREAD_DELETE_ANY, description: "Delete any thread",                   group_name: "content", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::THREAD_PIN,        description: "Pin / unpin threads",                 group_name: "content", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::THREAD_LOCK,       description: "Lock / unlock threads",               group_name: "content", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::THREAD_MOVE,       description: "Move threads to another category",    group_name: "content", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::POST_CREATE,       description: "Post replies",                        group_name: "content", min_trust: TrustLevel::Basic },
+    PermissionDef { key: perm::POST_EDIT_OWN,     description: "Edit own posts (within 24h)",         group_name: "content", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::POST_DELETE_OWN,   description: "Delete own posts",                    group_name: "content", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::POST_DELETE_ANY,   description: "Delete any post",                     group_name: "content", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::REACTION_ADD,      description: "Add reactions to posts",              group_name: "content", min_trust: TrustLevel::Basic },
+    PermissionDef { key: perm::FILE_UPLOAD,       description: "Upload files and images",             group_name: "content", min_trust: TrustLevel::Member },
+    PermissionDef { key: perm::TAG_CREATE,        description: "Create new tags",                     group_name: "content", min_trust: TrustLevel::Member },
+    // ── Catalog ──────────────────────────────────────────────────────────────
+    PermissionDef { key: perm::PRODUCT_MANAGE,    description: "Manage the product / material catalog",       group_name: "catalog", min_trust: TrustLevel::New },
+    // Crowd-sourced contribution: any member may PROPOSE a product (it lands as
+    // `draft`); only `product.manage` can publish it. Basic = email verified,
+    // which keeps throwaway bots out.
+    PermissionDef { key: perm::PRODUCT_SUBMIT,    description: "Submit a product to the catalog for review",  group_name: "catalog", min_trust: TrustLevel::Basic },
+    // ── Moderation ───────────────────────────────────────────────────────────
+    PermissionDef { key: perm::REPORT_CREATE,     description: "Report posts / threads",              group_name: "moderation", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::MOD_VIEW_REPORTS,  description: "View report queue",                   group_name: "moderation", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::MOD_RESOLVE,       description: "Resolve or dismiss reports",          group_name: "moderation", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::MOD_WARN,          description: "Warn users",                          group_name: "moderation", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::MOD_BAN_TEMP,      description: "Temporarily ban users",               group_name: "moderation", min_trust: TrustLevel::New },
+    // ── Admin ────────────────────────────────────────────────────────────────
+    PermissionDef { key: perm::ADMIN_USERS,         description: "Manage users and role assignments", group_name: "admin", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::ADMIN_BAN_PERMANENT, description: "Permanently ban users",             group_name: "admin", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::ADMIN_CATEGORIES,    description: "Create / edit / delete categories", group_name: "admin", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::ADMIN_ROLES,         description: "Manage roles and permissions",      group_name: "admin", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::ADMIN_CONFIG,        description: "Manage site configuration",         group_name: "admin", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::ADMIN_WEBHOOKS,      description: "Manage webhooks",                   group_name: "admin", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::ADMIN_PLUGINS,       description: "Install and manage plugins",        group_name: "admin", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::ADMIN_LANGUAGES,     description: "Manage site languages and translations", group_name: "admin", min_trust: TrustLevel::New },
+    PermissionDef { key: perm::ADMIN_EMAIL_TEMPLATES, description: "Edit transactional email templates",   group_name: "admin", min_trust: TrustLevel::New },
+];
+
+const MODERATOR_GRANTS: &[&str] = &[
+    perm::THREAD_CREATE,
+    perm::THREAD_EDIT_ANY, perm::THREAD_DELETE_ANY,
+    perm::THREAD_PIN, perm::THREAD_LOCK, perm::THREAD_MOVE,
+    perm::POST_CREATE, perm::POST_EDIT_OWN, perm::POST_DELETE_OWN, perm::POST_DELETE_ANY,
+    perm::REACTION_ADD, perm::FILE_UPLOAD, perm::TAG_CREATE,
+    perm::PRODUCT_SUBMIT,
+    perm::REPORT_CREATE,
+    perm::MOD_VIEW_REPORTS, perm::MOD_RESOLVE,
+    perm::MOD_WARN, perm::MOD_BAN_TEMP,
+];
+
+const MEMBER_GRANTS: &[&str] = &[
+    perm::THREAD_CREATE,
+    perm::POST_CREATE, perm::POST_EDIT_OWN, perm::POST_DELETE_OWN,
+    perm::REACTION_ADD, perm::FILE_UPLOAD, perm::TAG_CREATE,
+    perm::PRODUCT_SUBMIT,
+    perm::REPORT_CREATE,
+];
+
+/// The non-deletable roles. `grants` applies **only when a permission key is
+/// first created**, never re-asserted — re-applying each startup would silently
+/// undo an admin's revocation.
+///
+/// So adding a grant here does nothing to an install that already has that
+/// permission row; it reaches existing sites only if an admin grants it.
+pub const SYSTEM_ROLES: &[SystemRoleDef] = &[
+    SystemRoleDef {
+        slug: "admin",
+        name: "Administrator",
+        description: "Full system access",
+        color: "#dc3545",
+        is_default: false,
+        position: 0,
+        grants: RoleGrants::All,
+    },
+    SystemRoleDef {
+        slug: "moderator",
+        name: "Moderator",
+        description: "Category-scoped moderation permissions",
+        color: "#fd7e14",
+        is_default: false,
+        position: 1,
+        grants: RoleGrants::List(MODERATOR_GRANTS),
+    },
+    SystemRoleDef {
+        slug: "member",
+        name: "Member",
+        description: "Default member role",
+        color: "#0d6efd",
+        is_default: true,
+        position: 2,
+        grants: RoleGrants::List(MEMBER_GRANTS),
+    },
+];
+
+impl SystemRoleDef {
+    pub fn grants_key(&self, key: &str) -> bool {
+        match self.grants {
+            RoleGrants::All => true,
+            RoleGrants::List(keys) => keys.contains(&key),
+        }
+    }
 }

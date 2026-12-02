@@ -4,6 +4,19 @@
   border-radius: var(--bs-border-radius);
   overflow: hidden;
   background: var(--bs-body-bg);
+  transition: opacity 0.15s ease;
+}
+
+/* In-place swap (ferum-feed.js) is pending. The 0.15s DELAY is the whole point:
+   a swap that lands quickly — which is most of them — finishes before the dim
+   is ever painted, so the common case shows no loading state at all and only a
+   genuinely slow one gets feedback. Removing the class fades back through the
+   undelayed rule above. `pointer-events` applies immediately either way, which
+   is what stops a second tap racing the first. */
+.fr-feed--loading {
+  opacity: 0.55;
+  pointer-events: none;
+  transition: opacity 0.15s ease 0.15s;
 }
 
 .fr-thread-row {
@@ -171,6 +184,13 @@
   display: flex;
   gap: 0;
   border-bottom: 1px solid var(--bs-border-color);
+  /* Kept only as a safety net for a locale long enough to overflow a narrow
+     desktop column. On mobile the tabs are equal-width and cannot overflow, so
+     nothing scrolls there — which is why there is no scroll-shadow trick here
+     any more. The one that used to live here painted a stray vertical smudge in
+     the empty space after the last tab: this element is a shrink-to-fit flex
+     item, so its right edge sits mid-row, and the "cover" gradient was too soft
+     to hide the shadow it was supposed to hide. */
   overflow-x: auto;
   scrollbar-width: none;
   -ms-overflow-style: none;
@@ -180,7 +200,11 @@
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
-  padding: 0.5rem 0.875rem;
+  /* 1rem, matching .fr-cat-header and .fr-thread-row: this is what puts the
+     first tab's LABEL on the card's gutter. The tab strip has no padding of its
+     own, so the tab's padding is the whole inset — at 0.875rem the label sat
+     2px inside every other row in the card. */
+  padding: 0.5rem 1rem;
   font-size: 0.8125rem;
   font-weight: 500;
   color: var(--bs-secondary-color);
@@ -201,6 +225,165 @@
   border-bottom-color: var(--ferum-primary);
   font-weight: 600;
 }
+
+/* Filter chips — a SECOND axis, and the visual language is different on
+   purpose. The tabs are underlined and share one baseline (pick one ordering);
+   the chips are pill-shaped, outlined and individually toggleable (add or
+   remove a narrowing). When the two looked identical, readers could not tell
+   which control would reorder the page and which would empty it. */
+
+.fr-feed-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  border-bottom: 1px solid var(--bs-border-color);
+}
+
+/* The tab strip owns the underline when it sits inside the wrapper. */
+.fr-feed-controls .fr-sort-tabs { border-bottom: none; }
+
+.fr-filter-chips {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  /* Symmetric vertically, and on the gutter horizontally. Both halves were
+     wrong: an asymmetric 0.25rem/0.5rem made .fr-feed-controls centre this
+     group's content a couple of pixels above the tab labels beside it, and a
+     right padding of 0 left the last chip flush against the card border while
+     every thread row below it stopped at 1rem. On desktop this group is
+     right-aligned, so the right value is the one that shows. */
+  padding: 0 1rem 0 0;
+  flex-wrap: wrap;
+}
+
+.fr-filter-chips__label {
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--bs-secondary-color);
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+
+.fr-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  /* min-height keeps the 44px tap target (NF-UX-02) without inflating the
+     chip's visual weight past the tab strip beside it. */
+  min-height: 44px;
+  padding: 0.25rem 0.75rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--bs-secondary-color);
+  text-decoration: none;
+  white-space: nowrap;
+  /* NOT --bs-border-color. That token is a hairline SEPARATOR (#e5e7eb on
+     white, #1f2330 on #0f1117) and measures ~1.2:1 against the feed background
+     in both themes — so the pill outline, which is the entire visual signal
+     that these are a different axis from the tabs above, was invisible. WCAG
+     1.4.11 wants 3:1 for a control boundary; 65% of --bs-secondary-color gives
+     3.2:1 light / 3.4:1 dark and still reads as an outline, not a button. */
+  border: 1px solid color-mix(in srgb, var(--bs-secondary-color) 65%, transparent);
+  border-radius: 999px;
+  background: none;
+  transition: color 0.15s, border-color 0.15s, background-color 0.15s;
+}
+
+/* Touch has no hover and no title tooltip, so an active chip needs to say
+   "tap again to remove" in the mark itself. */
+.fr-filter-chip__clear { opacity: 0.75; margin-left: 0.1rem; }
+
+.fr-filter-chip:hover {
+  color: var(--bs-body-color);
+  border-color: var(--bs-secondary-color);
+  text-decoration: none;
+}
+
+.fr-filter-chip--on {
+  color: #fff;
+  background-color: var(--ferum-primary);
+  border-color: var(--ferum-primary);
+  font-weight: 600;
+}
+
+.fr-filter-chip--on:hover {
+  color: #fff;
+  filter: brightness(0.94);
+}
+
+/* ── Mobile: fixed tab bar + detached chips ──────────────────────────────
+   Five controls will not fit on one line of a 360px phone — that is
+   arithmetic, not a layout to be cleverer about. So they stay on two rows,
+   and the work goes into making each row look deliberate and hide nothing.
+
+   Row 1 is a FIXED (equal-width, gutter-to-gutter) tab bar, the standard mobile
+   idiom for a small set of mutually exclusive orderings. It replaced a
+   shrink-to-fit horizontal scroller, which is what made this area feel
+   unfinished: the strip ended in the middle of the row, the third tab was
+   clipped behind a hidden scrollbar at narrow widths, and it needed an edge
+   shadow to hint at the overflow. Equal-width thirds cannot overflow, so all
+   three sorts are always visible and none of that machinery is needed.
+
+   Row 2 stays detached pills. A connected, full-width bar against separate
+   floating pills is a stronger read of "pick one" vs "toggle each" than the
+   underline-plus-pills pairing was, which is what lets the uppercase FILTER
+   label drop entirely here — the word was carrying that distinction on its
+   own before and the shape now carries it.
+
+   It is dropped, NOT swapped for a funnel glyph. A funnel reads as "opens a
+   filter panel", so a decorative aria-hidden one sitting flush against two
+   real controls invites a tap that does nothing; and spending width on a
+   group label here contradicts the line above, which hides each tab's own
+   icon to buy width for its label. If the filter set ever outgrows one row,
+   the funnel comes back as a real <button> opening a sheet, with a count. */
+@media (max-width: 575.98px) {
+  .fr-feed-controls { justify-content: flex-start; }
+
+  .fr-sort-tabs {
+    width: 100%;
+    /* On the gutter. The labels are centred in equal thirds here, so what reads
+       as aligned is this strip's own left and right edge meeting the card
+       header and the chip row — not any label position. */
+    padding: 0 1rem;
+    /* No scroller on this breakpoint, so no clipped tab to hint at. */
+    overflow-x: visible;
+    /* The tab bar owns its own baseline here: with the rows stacked, the
+       active tab's 2px indicator would otherwise float above the chip row
+       with no rule to sit on. */
+    border-bottom: 1px solid var(--bs-border-color);
+  }
+
+  .fr-sort-tab {
+    /* Equal thirds. `0` basis, not `auto`, so a long label cannot win extra
+       width and push its neighbours out of the row. */
+    flex: 1 1 0;
+    justify-content: center;
+    text-align: center;
+    /* Wrapping instead of ellipsis: Vietnamese runs ~25% longer than English
+       ("Nhiều thảo luận nhất"), and two centred lines at this line-height fit
+       inside the 44px target with room to spare. Truncating a control's own
+       name is worse than letting it use the second line. */
+    white-space: normal;
+    line-height: 1.15;
+    font-size: 0.75rem;
+    padding: 0.375rem 0.25rem;
+    /* NF-UX-02 — the chips already carried this and the tabs did not, so the
+       two axes stacked at 37px and 44px. */
+    min-height: var(--fr-tap-target);
+  }
+
+  /* Decorative (aria-hidden) and ~20px each, which is width these equal-width
+     segments would rather spend on the label. Kept on desktop. */
+  .fr-sort-tab > i { display: none; }
+
+  /* Same 1rem gutter as the strip above and the thread rows below, so all
+     three left edges agree. */
+  .fr-filter-chips { width: 100%; padding: 0.5rem 1rem; }
+  .fr-filter-chips__label { display: none; }
+}
+
 
 /* ── Thread hero banner (thumbnail as cover, thread detail page) ── */
 .fr-thread-hero {
@@ -239,3 +422,357 @@
 .fr-post-op {
   border-left: 3px solid var(--ferum-primary) !important;
 }
+
+/* ── Search page ─────────────────────────────────────────────────
+   Search results reuse .fr-feed / .fr-thread-row, so their styling lives with
+   the feed; these are the page-specific bits (the search field, the quiet filter
+   row, and the removable active-category chip). */
+.fr-search-head { margin-bottom: 1.5rem; }
+
+/* Field + trailing submit button: input and button are separate, with a gap, so
+   this reads as the same idiom as the topbar's search rather than as a third
+   shape. (It used to mirror .fr-hero-search, a second search field in the
+   ferum-review masthead; that duplicate has since been removed.) */
+.fr-search-field {
+  display: flex;
+  gap: 0.5rem;
+  height: 48px;
+}
+.fr-search-field input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 1rem;
+  border: 1px solid var(--bs-border-color);
+  border-radius: var(--bs-border-radius-lg);
+  background: var(--bs-body-bg);
+  color: var(--bs-body-color);
+  font-size: 1rem;
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.fr-search-field input:focus {
+  border-color: var(--ferum-primary);
+  box-shadow: 0 0 0 3px rgba(var(--bs-primary-rgb), 0.12);
+}
+.fr-search-field input::placeholder { color: var(--bs-tertiary-color); }
+/* The browser's native search-clear "×" clashes with the theme — remove it. */
+.fr-search-field input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+}
+/* Submit — a restrained fill sized to the field, always an obvious tap target.
+   Each theme recolours it to its own accent (see ferum-review's override);
+   default uses the site primary. */
+.fr-search-submit {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0 1.15rem;
+  border: 1px solid var(--ferum-primary);
+  border-radius: var(--bs-border-radius-lg);
+  background: var(--ferum-primary);
+  color: #fff;
+  font-size: 0.9rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.fr-search-submit:hover {
+  background: var(--ferum-primary-dark);
+  border-color: var(--ferum-primary-dark);
+  color: #fff;
+}
+
+/* Filter — secondary, quiet; it is not the point of the page. */
+.fr-search-filter {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-top: 0.65rem;
+}
+.fr-search-filter-label {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--bs-tertiary-color);
+  white-space: nowrap;
+}
+.fr-search-filter .form-select { max-width: 240px; }
+/* The product tab carries four controls plus a button; they wrap on a phone
+   rather than shrinking each select below a usable width. */
+.fr-search-filter .form-select.w-auto { max-width: 100%; }
+
+/* Refine toolbar — sits under the tab strip, because the tab decides which of
+   these controls exist. */
+.fr-search-refine { margin-bottom: 1rem; }
+
+.fr-refine-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.fr-refine-filters {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.fr-refine-filters .form-select {
+  max-width: 100%;
+  border-color: var(--bs-border-color);
+  background-color: var(--bs-body-bg);
+  color: var(--bs-body-color);
+  font-size: 0.8125rem;
+  border-radius: var(--bs-border-radius);
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+.fr-refine-filters .form-select:hover {
+  border-color: color-mix(in srgb, var(--bs-secondary-color) 40%, var(--bs-border-color));
+  background-color: var(--bs-tertiary-bg);
+}
+.fr-refine-filters .form-select:focus {
+  border-color: var(--ferum-primary);
+  box-shadow: 0 0 0 3px rgba(var(--bs-primary-rgb), 0.12);
+}
+.fr-refine-filters .form-select.is-active {
+  border-color: var(--ferum-primary);
+  background-color: color-mix(in srgb, var(--ferum-primary) 6%, var(--bs-body-bg));
+  color: var(--ferum-primary);
+  font-weight: 600;
+}
+
+/* Sorting is contextually tied to the results grid header */
+.fr-search-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  line-height: 1;
+}
+.fr-search-filter-label {
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--bs-secondary-color);
+  white-space: nowrap;
+  line-height: 1;
+}
+
+.fr-sort-select {
+  display: inline-block;
+  width: auto;
+  border: none !important;
+  background-color: transparent !important;
+  box-shadow: none !important;
+  padding: 0.15rem 1.15rem 0.15rem 0.2rem !important;
+  background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%234b5563' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m2 5 6 6 6-6'/%3e%3c/svg%3e") !important;
+  background-repeat: no-repeat !important;
+  background-position: right 0.1rem center !important;
+  background-size: 10px 10px !important;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--bs-body-color);
+  cursor: pointer;
+  -webkit-appearance: none !important;
+  -moz-appearance: none !important;
+  appearance: none !important;
+  transition: color 0.15s ease;
+}
+.fr-sort-select:hover {
+  color: var(--ferum-primary);
+}
+.fr-sort-select:focus {
+  outline: none;
+  color: var(--ferum-primary);
+}
+
+[data-bs-theme="dark"] .fr-sort-select {
+  background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%2394a3b8' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m2 5 6 6 6-6'/%3e%3c/svg%3e") !important;
+}
+
+/* On a phone four dropdowns push the results a screen and a half down, so they
+   collapse behind a disclosure. The toggle carries the active count: hiding
+   controls is fine, hiding the fact that some are *set* is not. */
+.fr-refine-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 44px;
+  padding: 0 1rem;
+  border: 1px solid var(--bs-border-color);
+  border-radius: var(--bs-border-radius);
+  background: var(--bs-body-bg);
+  color: var(--bs-body-color);
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+@media (max-width: 767.98px) {
+  .fr-refine-controls { display: none; }
+  .fr-refine-controls.is-open {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.65rem;
+    margin-top: 0.75rem;
+    padding: 0.875rem;
+    background-color: var(--bs-tertiary-bg);
+    border: 1px solid var(--bs-border-color);
+    border-radius: 0.75rem;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.03);
+  }
+  .fr-refine-filters {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.65rem;
+    width: 100%;
+  }
+  .fr-refine-filters .form-select {
+    width: 100% !important;
+    max-width: 100% !important;
+    min-height: 42px; /* Thumb-friendly touch target */
+    font-size: 0.875rem;
+    border-radius: var(--bs-border-radius);
+    background-color: var(--bs-body-bg);
+  }
+  .fr-search-sort {
+    margin-top: 0.25rem;
+  }
+}
+
+/* Active filters, as removable pills. The row exists because four dropdowns
+   cannot answer "what is narrowing this page?" at a glance. */
+.fr-search-chips {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+  margin: -0.5rem 0 1rem;
+}
+
+/* Quiet escape hatch next to the filter bar. A text link, not a button: it
+   undoes a choice, it is not a fifth control competing with the four above. */
+.fr-search-clear {
+  font-size: 0.82rem;
+  color: var(--bs-secondary-color);
+  text-decoration: none;
+  align-self: center;
+}
+.fr-search-clear:hover { color: var(--ferum-primary); text-decoration: underline; }
+
+.fr-search-count { font-size: 0.9rem; color: var(--bs-secondary-color); }
+
+/* Active category as a removable pill; doubles as the clear-filter control. */
+.fr-search-catchip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.25rem 0.7rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--bs-body-color);
+  background: var(--bs-secondary-bg);
+  border: 1px solid var(--bs-border-color);
+  border-radius: 999px;
+  text-decoration: none;
+  transition: color 0.15s, border-color 0.15s;
+}
+.fr-search-catchip:hover { color: var(--ferum-primary); border-color: var(--ferum-primary); }
+
+/* Result-kind tabs ─────────────────────────────────────────────
+   Products and discussions are separate result sets, never interleaved, so the
+   switch between them is a real navigation control rather than a filter chip.
+   The count on each tab is the load-bearing part: it tells you what is on the
+   tab you are not looking at. Horizontally scrollable so three tabs plus counts
+   never wrap on a narrow phone. */
+.fr-search-tabs {
+  display: flex;
+  gap: 0.25rem;
+  margin-bottom: 1.25rem;
+  border-bottom: 1px solid var(--bs-border-color);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.fr-search-tabs::-webkit-scrollbar { display: none; }
+.fr-search-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  /* 44px min tap target (NF-UX-02) without padding the row out of proportion. */
+  min-height: 44px;
+  padding: 0 0.9rem;
+  border-bottom: 2px solid transparent;
+  color: var(--bs-secondary-color);
+  font-size: 0.9rem;
+  font-weight: 600;
+  white-space: nowrap;
+  text-decoration: none;
+  transition: color 0.15s, border-color 0.15s;
+}
+.fr-search-tab:hover { color: var(--bs-body-color); }
+.fr-search-tab.active {
+  color: var(--ferum-primary);
+  border-bottom-color: var(--ferum-primary);
+}
+/* Catalogue sub-nav: the tab strip shares its row with the "suggest a product"
+   action, so the rule under it has to run the full width of that row. Left on
+   the tabs alone it stopped where the last tab did, leaving the action floating
+   over a gap and the rule looking like it had been cut short. The border moves
+   to the row; the tabs keep their per-tab underline for the active state. */
+.fr-catalog-nav {
+  border-bottom: 1px solid var(--bs-border-color);
+}
+.fr-catalog-nav .fr-search-tabs {
+  border-bottom: none;
+  /* The row owns the spacing below now; the strip sits flush on the rule. */
+  margin-bottom: -1px;
+}
+.fr-search-tab-count {
+  padding: 0.05rem 0.45rem;
+  border-radius: 999px;
+  background: var(--bs-secondary-bg);
+  color: var(--bs-secondary-color);
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1.5;
+}
+.fr-search-tab.active .fr-search-tab-count {
+  background: rgba(var(--bs-primary-rgb), 0.14);
+  color: var(--ferum-primary);
+}
+
+/* Section header for the mixed "All" view: names the block and offers the way
+   into the full set, so the preview row never looks like the whole answer. */
+.fr-search-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+.fr-search-section-title {
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--bs-secondary-color);
+}
+/* Count beside the section title on the "All" view, so every section states its
+   size whether or not it also has a "see all" link. */
+.fr-search-section-count {
+  margin-left: 0.4rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--bs-tertiary-color);
+}
+.fr-search-section-more {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--ferum-primary);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.fr-search-section-more:hover { text-decoration: underline; }

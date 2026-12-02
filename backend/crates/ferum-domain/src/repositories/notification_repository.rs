@@ -21,4 +21,15 @@ pub trait NotificationRepository: Send + Sync {
     ) -> Result<Notification, AppError>;
     async fn mark_read(&self, id: Uuid, user_id: Uuid) -> Result<(), AppError>;
     async fn mark_all_read(&self, user_id: Uuid) -> Result<(), AppError>;
+
+    /// Deletes notifications past their retention window, returning the count.
+    ///
+    /// Two windows: a read notification has done its job, an unread one is still
+    /// pending and gets far longer. Without this the table grows for the life of
+    /// the account and `/notifications` costs a `COUNT` over all of it.
+    async fn delete_expired(
+        &self,
+        read_retention_days: u32,
+        unread_retention_days: u32,
+    ) -> Result<u64, AppError>;
 }

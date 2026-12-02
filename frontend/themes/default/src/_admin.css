@@ -42,26 +42,6 @@ html, body { height: 100%; margin: 0; }
   border-bottom: 1px solid var(--bs-border-color);
   flex-shrink: 0;
 }
-.adm-brand-logo {
-  width: 30px;
-  height: 30px;
-  border-radius: .375rem;
-  background: var(--bs-primary, #0d6efd);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #fff;
-  font-weight: 800;
-  font-size: .85rem;
-  flex-shrink: 0;
-}
-.adm-brand-logo-img {
-  width: 30px;
-  height: 30px;
-  object-fit: contain;
-  border-radius: .375rem;
-  flex-shrink: 0;
-}
 .adm-brand-text {
   display: flex;
   flex-direction: column;
@@ -197,6 +177,45 @@ html, body { height: 100%; margin: 0; }
 }
 .adm-theme-preview img { width: 100%; height: 100%; object-fit: cover; display: block; }
 
+/* ── Theme card actions ─────────────────────────────────────── */
+/* Every control in the footer is a 44px tap target (NF-UX-02). */
+.adm-theme-actions .btn,
+.adm-theme-actions .adm-theme-status {
+  min-height: 44px;
+}
+.adm-theme-actions .adm-icon-btn {
+  min-width: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* The active theme states its status as text, never as a button: the footer
+   of an active card has no action to offer, and a control shaped like a button
+   that cannot be pressed reads as a broken button. */
+.adm-theme-status {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  font-size: .875rem;
+  font-weight: 600;
+  color: var(--bs-success-text-emphasis);
+}
+
+/* Inert but still focusable. `disabled` would drop the control out of the tab
+   order, so the tooltip explaining *why* it is unavailable would never reach
+   keyboard or screen-reader users — the only ones who cannot hover to see it. */
+.adm-theme-actions .adm-icon-btn[aria-disabled="true"] {
+  opacity: .45;
+  cursor: not-allowed;
+}
+
+/* The file input is visually hidden but focusable, so the label styled as a
+   button needs to render the focus ring on the input's behalf. */
+.adm-theme-actions input:focus-visible + .btn {
+  box-shadow: 0 0 0 .25rem rgba(var(--bs-primary-rgb), .25);
+}
+
 /* ── Dashboard stat icon ────────────────────────────────────── */
 .adm-stat-icon {
   width: 40px;
@@ -228,6 +247,34 @@ html, body { height: 100%; margin: 0; }
 .adm-section-label {
   font-size: .7rem;
   letter-spacing: .06em;
+}
+
+/* ── Modal form sections ───────────────────────────────────── */
+
+.adm-form-section {
+  border: 0;
+  padding: 0;
+  margin: 0 0 1.5rem;
+  min-width: 0; /* fieldset defaults to min-content, which breaks flex/grid children */
+}
+
+.adm-form-section:last-child { margin-bottom: 0; }
+
+/* Deliberately not `.text-muted`: at this size on a dark surface the muted
+   token lands under the 4.5:1 contrast floor. Body colour at 85% keeps the
+   caption subordinate to the labels while staying legible. */
+.adm-form-legend {
+  float: none;      /* UA stylesheets float <legend>, which collapses the rule below */
+  width: auto;
+  margin-bottom: .75rem;
+  padding-bottom: .35rem;
+  border-bottom: 1px solid var(--bs-border-color);
+  font-size: .8125rem;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--bs-body-color);
+  opacity: .85;
 }
 
 /* ── Audit log ──────────────────────────────────────────────── */
@@ -268,15 +315,84 @@ html, body { height: 100%; margin: 0; }
 .audit-log-popover { --bs-popover-max-width: 500px; }
 .audit-log-popover .popover-body { padding: 1rem; min-width: 440px; }
 
-/* ── Mobile sidebar toggle ──────────────────────────────────── */
+/* ── Sidebar drawer (below lg) ──────────────────────────────────
+   `position: fixed` applies across this whole range, not just to the open
+   state: the base rule is display:flex, so a merely-hidden sidebar still in
+   the flow would reserve 220px of the .adm-shell row. Hidden state is
+   visibility + transform rather than `display`, so the panel can slide out as
+   well as in; visibility is a discrete property, hence the asymmetric 0s-delay
+   transitions — see the same pattern and the same warning in _layout.css. */
 @media (max-width: 991.98px) {
-  .adm-sidebar { display: none; }
-  .adm-sidebar.show {
-    display: flex;
+  .adm-sidebar {
     position: fixed;
+    top: 0;
+    left: 0;
+    height: 100dvh;
     z-index: 1050;
     box-shadow: 0 0 24px rgba(0,0,0,.2);
+    visibility: hidden;
+    transform: translateX(-100%);
+    transition: transform .26s cubic-bezier(.4, 0, .2, 1), visibility 0s linear .26s;
   }
+  .adm-sidebar.is-open {
+    visibility: visible;
+    transform: none;
+    transition: transform .26s cubic-bezier(.4, 0, .2, 1), visibility 0s linear 0s;
+  }
+
+  .adm-sidebar-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 1049;
+    background: rgba(0, 0, 0, .45);
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity .26s ease, visibility 0s linear .26s;
+  }
+  .adm-sidebar.is-open ~ .adm-sidebar-backdrop {
+    opacity: 1;
+    visibility: visible;
+    transition: opacity .26s ease, visibility 0s linear 0s;
+  }
+
+  /* Keep the brand text clear of the close button. */
+  .adm-brand { padding-right: 3.25rem; }
+}
+
+/* Close button — sits in the brand row. .adm-nav owns the scroll (flex:1;
+   overflow-y:auto), so the brand row does not move and this stays put. Outside
+   the media query above because `.d-lg-none` in the markup handles hiding it on
+   desktop. */
+.adm-sidebar-close {
+  position: absolute;
+  top: calc((var(--adm-header-h) - var(--fr-tap-target)) / 2);
+  right: .5rem;
+  z-index: 1;
+  width: var(--fr-tap-target);
+  height: var(--fr-tap-target);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--bs-border-radius);
+  background: transparent;
+  color: var(--bs-secondary-color);
+  cursor: pointer;
+}
+.adm-sidebar-close:hover { background: var(--bs-secondary-bg); color: var(--bs-body-color); }
+.adm-sidebar-close:focus-visible { outline: 2px solid var(--ferum-primary); outline-offset: 2px; }
+
+/* NF-UX-02: .btn-sm caps the toggle at 36px (_bootstrap-overrides.css), and the
+   coarse-pointer bump below only covers table buttons. _admin.css is imported
+   after _bootstrap-overrides.css, so equal specificity resolves here. */
+.adm-sidebar-toggle {
+  min-width: var(--fr-tap-target);
+  min-height: var(--fr-tap-target);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .adm-sidebar, .adm-sidebar-backdrop { transition: none; }
 }
 
 /* ── Touch target — WCAG 2.1 AA min 44px on touch devices ──── */
@@ -289,4 +405,71 @@ html, body { height: 100%; margin: 0; }
     align-items: center;
     justify-content: center;
   }
+}
+
+/* ── Field group label ──────────────────────────────────────────
+   A quiet subheading that splits one card into named groups of fields, so a
+   form is read as "where to connect" then "who to connect as" rather than as a
+   flat list of inputs. Deliberately lighter than .card-header: it must not
+   compete with the card's own title, only separate what sits under it. */
+.fr-field-group-label {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--bs-tertiary-color);
+  margin-bottom: 0.5rem;
+}
+
+/* ── Inert field group ──────────────────────────────────────────
+   A group whose controls are switched off. Only the CONTROLS dim: the group
+   heading and the help text stay at full contrast, because "off" is a state an
+   operator reads *before* deciding whether to turn it on. An `opacity` on the
+   container dimmed the explanation along with the inputs, and at 50% over an
+   already-tertiary colour it was barely legible — the panel read as broken.
+
+   `[readonly]` is listed beside `:disabled` because Bootstrap 5 gives the
+   disabled look to `:disabled` only, and one input here has to stay readonly
+   rather than disabled so it keeps being submitted (see ferum-admin.js). Without
+   this it would be the one control in a switched-off group still looking live. */
+.fr-fields-inert .form-control:disabled,
+.fr-fields-inert .form-control[readonly],
+.fr-fields-inert .input-group-text {
+  opacity: 0.75;
+}
+.fr-fields-inert .form-control[readonly] {
+  background-color: var(--bs-secondary-bg);
+}
+
+/* ── Site Copy language sub-tabs ────────────────────────────
+   Pills inside a card header, sized down so they read as a scope switch for the
+   fields below rather than as navigation competing with the page's own tab strip.
+   `--bs-nav-pills-*` rather than element selectors so Bootstrap's own active,
+   hover and focus states still apply untouched. */
+.adm-copy-langs {
+  --bs-nav-link-font-size: .8125rem;
+  --bs-nav-link-padding-y: .3rem;
+  --bs-nav-link-padding-x: .7rem;
+  --bs-nav-pills-border-radius: 2rem;
+  gap: .25rem;
+  flex-wrap: wrap;
+}
+
+/* 44px tap target on touch without inflating the pills on a mouse-driven
+   desktop, where they sit in a dense header. */
+@media (pointer: coarse) {
+  .adm-copy-langs { --bs-nav-link-padding-y: .6rem; }
+}
+
+/* The "fallback" badge, styled here rather than with utility classes so the active
+   state can win on specificity instead of `!important`: on a filled pill the muted
+   token would land under the contrast floor against the accent. */
+.adm-copy-langs .nav-link .badge {
+  background-color: var(--bs-secondary-bg);
+  color: var(--bs-secondary-color);
+}
+
+.adm-copy-langs .nav-link.active .badge {
+  background-color: rgba(255, 255, 255, .22);
+  color: #fff;
 }

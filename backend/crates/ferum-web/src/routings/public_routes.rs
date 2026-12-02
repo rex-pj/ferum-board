@@ -14,6 +14,10 @@ pub fn public_page_routes() -> Router<AppState> {
         .route("/forum", get(pages::forum::forum_index))
         .route("/forum/{slug}", get(pages::forum::category))
         .route("/forum/t/{slug}", get(pages::forum::thread_detail))
+        .route("/catalog", get(pages::catalog::catalog_index))
+        .route("/catalog/{slug}", get(pages::catalog::catalog_detail))
+        .route("/materials", get(pages::catalog::materials_index))
+        .route("/brands", get(pages::catalog::brands_index))
         .route("/go/post/{id}", get(pages::forum::goto_post))
         .route("/sitemap.xml", get(pages::sitemap::sitemap_xml))
         .route("/robots.txt", get(pages::sitemap::robots_txt))
@@ -25,6 +29,9 @@ pub fn public_page_routes() -> Router<AppState> {
         .route("/forgot-password", get(pages::auth::forgot_password).post(pages::auth::forgot_password_post))
         .route("/reset-password", get(pages::auth::reset_password).post(pages::auth::reset_password_post))
         .route("/verify-email/{token}", get(pages::auth::verify_email))
+        // No auth: the signed token in the path is the authorisation. See the
+        // module doc for why a login wall here would cost more than it protects.
+        .route("/unsubscribe/{token}", get(pages::unsubscribe::unsubscribe))
         .route("/account", get(pages::account::account))
         .route("/notifications", get(pages::account::notifications))
         .route("/bookmarks", get(pages::account::bookmarks))
@@ -84,8 +91,14 @@ pub fn api_routes(state: AppState, write_rl: Arc<RateLimitConfig>) -> Router<App
                 .delete(api::bookmarks::remove_bookmark),
         )
         .route(
-            "/{id}/thumbnail",
+            "/{slug}/thumbnail",
             post(api::threads::upload_thumbnail).delete(api::threads::delete_thumbnail),
+        )
+        .route(
+            "/{slug}/rating",
+            get(api::reviews::get_rating)
+                .post(api::reviews::submit_rating)
+                .delete(api::reviews::delete_rating),
         )
         .layer(axum::middleware::from_fn_with_state(state.clone(), rate_limit_middleware))
         .layer(axum::Extension(write_rl.clone()));
@@ -158,6 +171,37 @@ pub fn api_routes(state: AppState, write_rl: Arc<RateLimitConfig>) -> Router<App
         .layer(axum::middleware::from_fn_with_state(state.clone(), rate_limit_middleware))
         .layer(axum::Extension(write_rl.clone()));
 
+    // Language switching. Rate-limited as a write because it touches the DB for
+    // signed-in users, but deliberately open to guests — they are the majority of
+    // readers and have no account to hold a preference.
+    let locale_routes = Router::new()
+        .route("/locale", axum::routing::put(api::locale::set_locale))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), rate_limit_middleware))
+        .layer(axum::Extension(write_rl.clone()));
+
+    // Public catalog reads (no auth, no rate limit — same class as category/thread reads).
+    let catalog_routes = Router::new()
+        .route("/products", get(api::products::list_products))
+        .route("/products/{slug}", get(api::products::get_product))
+        .route("/materials", get(api::products::list_materials))
+        .route("/brands", get(api::products::list_brands))
+        .route(
+            "/product-categories",
+            get(api::products::list_product_categories),
+        );
+
+    // Member-submitted products (crowd-sourced catalog). Rate-limited like other
+    // public writes; the handler enforces `product.submit` + email-verified.
+    let catalog_write_routes = Router::new()
+        .route("/products", post(api::products::submit_product))
+        .route("/products/{id}/media", post(api::products::upload_media))
+        .route(
+            "/products/{id}/media/{media_id}",
+            axum::routing::delete(api::products::delete_media),
+        )
+        .layer(axum::middleware::from_fn_with_state(state.clone(), rate_limit_middleware))
+        .layer(axum::Extension(write_rl.clone()));
+
     let plugin_rpc_routes = Router::new()
         .route("/{slug}/rpc/{action}", post(api::plugin_rpc::invoke))
         .route("/{slug}/media", post(api::plugin_rpc::upload_media))
@@ -168,6 +212,9 @@ pub fn api_routes(state: AppState, write_rl: Arc<RateLimitConfig>) -> Router<App
         .merge(search_routes)
         .merge(tag_routes)
         .merge(preview_routes)
+        .merge(locale_routes)
+        .merge(catalog_routes)
+        .merge(catalog_write_routes)
         .nest("/categories", category_routes)
         .nest("/threads", thread_routes)
         .nest("/posts", post_routes)

@@ -1,0 +1,13 @@
+{% extends "default/templates/base.html" %}
+{#
+  Ferum Review — pass-through shell over the default theme's structure.
+
+  Overrides nothing on purpose: this is a re-skin, and all visual work lives in
+  assets/theme.css. Required because the theme-package validator rejects an
+  upload without templates/base.html, and because catalog/product.html extends
+  THIS base — so it is the seam for shell-level changes.
+
+  Blocks available: title, description, meta_social, head_extra, topbar,
+  layout_class, page_inner_class, main_class, content, right_sidebar_wrap,
+  bottom_nav, scripts.
+#}

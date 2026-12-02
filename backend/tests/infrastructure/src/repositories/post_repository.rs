@@ -62,7 +62,7 @@ async fn make_thread(
             category_id,
             author_id,
             title: format!("Thread {n}"),
-            slug: format!("thread-{n}"),
+            slug: format!("thread-{n}"), product_id: None,
         })
         .await
         .expect("create test thread")
@@ -215,7 +215,7 @@ async fn list_by_author_includes_thread_context() {
 
     // list_by_author does a secondary SELECT against threads to get slug + title
     let (posts, total) = repo
-        .list_by_author(user.id, 1, 20)
+        .list_by_author(user.id, &[cat.id], 1, 20)
         .await
         .expect("list_by_author with thread JOIN executes");
 
@@ -225,6 +225,34 @@ async fn list_by_author_includes_thread_context() {
         "thread_slug must be populated from secondary JOIN");
     assert_eq!(posts[0].thread_title.as_deref(), Some("Thread 1"),
         "thread_title must be populated from secondary JOIN");
+
+    db.teardown().await;
+}
+
+/// The visibility restriction is a hard filter, and an empty allow-list is the
+/// fail-closed case — it must yield nothing rather than everything. This backs a
+/// public unauthenticated endpoint, so getting it the wrong way round publishes
+/// every post in the forum.
+#[tokio::test]
+async fn list_by_author_excludes_posts_outside_the_allowed_categories() {
+    let db = TestDb::new("post_list_by_author_cat_filter").await;
+    let repo = PgPostRepository::new(db.conn.clone());
+
+    let user = make_user(&db.conn, 1).await;
+    let visible = make_category(&db.conn, "general").await;
+    let hidden = make_category(&db.conn, "staff").await;
+    let in_visible = make_thread(&db.conn, visible.id, user.id, 1).await;
+    let in_hidden = make_thread(&db.conn, hidden.id, user.id, 2).await;
+    make_post(&db.conn, in_visible.id, user.id, PostStatus::Published).await;
+    make_post(&db.conn, in_hidden.id, user.id, PostStatus::Published).await;
+
+    let (posts, total) = repo.list_by_author(user.id, &[visible.id], 1, 20).await.unwrap();
+    assert_eq!(total, 1, "only the post in the allowed category counts");
+    assert_eq!(posts[0].thread_id, in_visible.id);
+
+    let (posts, total) = repo.list_by_author(user.id, &[], 1, 20).await.unwrap();
+    assert_eq!(total, 0, "an empty allow-list must match nothing, not everything");
+    assert!(posts.is_empty());
 
     db.teardown().await;
 }
@@ -415,6 +443,69 @@ async fn content_md_by_thread_returns_one_entry_per_post_not_a_set() {
 
     let contents = repo.content_md_by_thread(thread.id).await.expect("query");
     assert_eq!(contents.len(), 2, "identical bodies must not be collapsed");
+
+    db.teardown().await;
+}
+
+/// `list_by_thread` and `position_in_thread` must agree on the ordering, or a
+/// deep link lands on the wrong page.
+///
+/// `position_in_thread` has always counted "posts before this one" as
+/// `created_at <` OR (`created_at =` AND `id <`) — an explicit total order.
+/// `list_by_thread` ordered by `created_at` alone, which is not one: on exact
+/// ties the planner may return either row first, so a post could repeat on one
+/// page and never appear on another, and the computed position disagreed with
+/// where the post actually rendered. Ties are not exotic — bulk-seeded and
+/// imported threads produce them routinely.
+#[tokio::test]
+async fn list_by_thread_and_position_in_thread_agree_on_tied_timestamps() {
+    use sea_orm::{ActiveModelTrait, Set};
+
+    let db = TestDb::new("post_order_tiebreak").await;
+    let repo = PgPostRepository::new(db.conn.clone());
+
+    let user = make_user(&db.conn, 1).await;
+    let cat = make_category(&db.conn, "general").await;
+    let thread = make_thread(&db.conn, cat.id, user.id, 1).await;
+
+    // Four posts sharing one timestamp to the microsecond.
+    let tied_at = chrono::Utc::now().fixed_offset();
+    for _ in 0..4 {
+        let m = ferum_infrastructure::entities::posts::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            thread_id: Set(thread.id),
+            author_id: Set(user.id),
+            content_md: Set("tied".to_string()),
+            content_html: Set("<p>tied</p>".to_string()),
+            created_at: Set(tied_at),
+            ..Default::default()
+        };
+        m.insert(&db.conn).await.expect("insert tied post");
+    }
+
+    // Page through two at a time and confirm every post is seen exactly once.
+    let (page1, total) = repo.list_by_thread(thread.id, None, 1, 2).await.unwrap();
+    let (page2, _) = repo.list_by_thread(thread.id, None, 2, 2).await.unwrap();
+    assert_eq!(total, 4);
+
+    let mut seen: Vec<Uuid> = page1.iter().chain(page2.iter()).map(|p| p.id).collect();
+    let unique = seen.clone().into_iter().collect::<std::collections::HashSet<_>>();
+    seen.sort();
+    assert_eq!(unique.len(), 4, "no post may repeat or vanish across pages: {seen:?}");
+
+    // And each post's computed position matches where it actually rendered.
+    for (index, post) in page1.iter().chain(page2.iter()).enumerate() {
+        let position = repo
+            .position_in_thread(thread.id, post.id, None)
+            .await
+            .unwrap()
+            .expect("visible post has a position");
+        assert_eq!(
+            position as usize, index,
+            "position_in_thread disagrees with list_by_thread for {}",
+            post.id
+        );
+    }
 
     db.teardown().await;
 }

@@ -7,10 +7,11 @@ use dashmap::DashMap;
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::constants::{DEFAULT_MAX_THREADS_PER_PAGE, DEFAULT_POST_EDIT_WINDOW_HOURS, MAX_TAGS_PER_THREAD, MAX_THUMBNAIL_BYTES};
+use crate::constants::{as_mb, DEFAULT_MAX_THREADS_PER_PAGE, DEFAULT_POST_EDIT_WINDOW_HOURS, MAX_TAGS_PER_THREAD, MAX_THUMBNAIL_BYTES};
 use crate::event_bus::EventPublisher;
+use crate::image_pipeline::{ImagePipeline, ImageTarget};
 use crate::permission::PermissionChecker;
-use crate::ports::{CacheService, ForumJob, HookContext, HookDecision, JobQueue, NullPluginRuntime, PluginHookRuntime};
+use crate::ports::{CacheService, ForumJob, HookContext, HookDecision, JobQueue, NullPluginRuntime, PluginHookRuntime, StorageService};
 use crate::shared::{AppError, OptionExt};
 use crate::storage_utils::{cas_key, validate_image_content_type};
 use crate::validators::validate_image_magic;
@@ -26,7 +27,8 @@ use ferum_domain::repositories::site_config_repository::{
 use ferum_domain::repositories::stored_file_repository::StoredFileRepository;
 use ferum_domain::repositories::tag_repository::TagRepository;
 use ferum_domain::repositories::thread_repository::{
-    AdminThreadFilter, NewThread, ThreadFilter, ThreadRepository, ThreadSort, UpdateThread,
+    AdminThreadFilter, NewThread, ThreadFeedFilter, ThreadFilter, ThreadRepository, ThreadSort,
+    UpdateThread,
 };
 use ferum_domain::repositories::user_repository::UserRepository;
 use ferum_domain::AuthUser;
@@ -37,12 +39,16 @@ pub struct ThreadUseCase {
     pub posts: Arc<dyn PostRepository>,
     pub jobs: Arc<dyn JobQueue>,
     pub stored_files: Arc<dyn StoredFileRepository>,
+    /// Blob bytes and the authority on file URL shape.
+    pub storage: Arc<dyn StorageService>,
     pub event_bus: Arc<dyn EventPublisher>,
     pub cache: Arc<dyn CacheService>,
     pub tags: Arc<dyn TagRepository>,
     pub users: Arc<dyn UserRepository>,
     pub plugin_runtime: Arc<dyn PluginHookRuntime>,
     pub site_config: Option<Arc<dyn SiteConfigRepository>>,
+    /// `None` stores the uploaded bytes untouched — see `UserUseCase::images`.
+    pub images: Option<Arc<ImagePipeline>>,
     /// When true: dedup views via the thread_view_dedup table (each viewer counts once per thread per day).
     /// When false: every request counts as a view.
     pub dedup_view_counts: bool,
@@ -52,12 +58,14 @@ pub struct ThreadUseCase {
 }
 
 impl ThreadUseCase {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         threads: Arc<dyn ThreadRepository>,
         categories: Arc<dyn CategoryRepository>,
         posts: Arc<dyn PostRepository>,
         jobs: Arc<dyn JobQueue>,
         stored_files: Arc<dyn StoredFileRepository>,
+        storage: Arc<dyn StorageService>,
         event_bus: Arc<dyn EventPublisher>,
         cache: Arc<dyn CacheService>,
         tags: Arc<dyn TagRepository>,
@@ -69,12 +77,14 @@ impl ThreadUseCase {
             posts,
             jobs,
             stored_files,
+            storage,
             event_bus,
             cache,
             tags,
             users,
             plugin_runtime: Arc::new(NullPluginRuntime),
             site_config: None,
+            images: None,
             dedup_view_counts: false,
             view_count_buffer: Arc::new(DashMap::new()),
         }
@@ -98,7 +108,7 @@ impl ThreadUseCase {
             .map(|e| *e.key())
             .collect::<Vec<_>>()
             .into_iter()
-            .filter_map(|k| self.view_count_buffer.remove(&k).map(|(k, v)| (k, v)))
+            .filter_map(|k| self.view_count_buffer.remove(&k))
             .collect();
 
         for (thread_id, count) in snapshot {
@@ -122,11 +132,29 @@ impl ThreadUseCase {
         self
     }
 
-    async fn max_threads_per_page(&self) -> u64 {
+    pub fn with_images(mut self, images: Arc<ImagePipeline>) -> Self {
+        self.images = Some(images);
+        self
+    }
+
+    /// The admin-configured ceiling on thread-list page size.
+    ///
+    /// **Public because the handler has to build its pagination from the same
+    /// number this clamps to.** It used to be private, so handlers passed
+    /// `paginate(..., 100)` and then `PaginationCtx::new(page, 100, total)`
+    /// while the list itself came back clamped to 30 — the navigation
+    /// advertised `total/100` pages, every page after the first was offset by
+    /// 30, and everything past `30 × total_pages` was unreachable with no error
+    /// anywhere. `?per_page=100` on a busy forum was enough to trigger it.
+    pub async fn max_page_size(&self) -> u64 {
         match &self.site_config {
             Some(sc) => get_config_u64(sc.as_ref(), "max_threads_per_page", DEFAULT_MAX_THREADS_PER_PAGE).await,
             None => DEFAULT_MAX_THREADS_PER_PAGE,
         }
+    }
+
+    async fn max_threads_per_page(&self) -> u64 {
+        self.max_page_size().await
     }
 
     async fn post_edit_window_hours(&self) -> i64 {
@@ -265,6 +293,7 @@ impl ThreadUseCase {
         actor: Option<&AuthUser>,
         category_slug: &str,
         sort: ThreadSort,
+        feed_filter: ThreadFeedFilter,
         page: u64,
         per_page: u64,
     ) -> Result<(Vec<Thread>, u64), AppError> {
@@ -277,11 +306,15 @@ impl ThreadUseCase {
         PermissionChecker::can_view_category(actor, &category)?;
 
         let per_page = per_page.min(self.max_threads_per_page().await);
-        let filter = ThreadFilter { sort };
+        let filter = ThreadFilter { sort, filter: feed_filter };
         // The category thread count is identical for every viewer (no per-user filter),
-        // so cache it briefly and skip the COUNT(*) on the hot path. Sort matters because
-        // Unanswered/Solved add WHERE predicates that change the total.
-        let count_key = format!("threads:count:cat:{}:{}", category.id, filter.sort.as_str());
+        // so cache it briefly and skip the COUNT(*) on the hot path.
+        //
+        // Keyed on the FILTER, not the sort: a total counts rows, and only the
+        // filter changes which rows there are. Keying it on the sort — as this
+        // did while the two were one enum — split one cache entry into three that
+        // hold the identical number.
+        let count_key = format!("threads:count:cat:{}:{}", category.id, filter.filter.as_str());
         let cached_total = self.read_cached_count(&count_key).await;
         let (mut threads, total) = self
             .threads
@@ -305,6 +338,7 @@ impl ThreadUseCase {
         &self,
         actor: Option<&AuthUser>,
         sort: ThreadSort,
+        feed_filter: ThreadFeedFilter,
         page: u64,
         per_page: u64,
     ) -> Result<(Vec<Thread>, u64), AppError> {
@@ -312,14 +346,27 @@ impl ThreadUseCase {
         let visible_ids: Vec<Uuid> = category_map.keys().cloned().collect();
         let per_page = per_page.min(self.max_threads_per_page().await);
 
+        // Resolved from the map already in hand — no extra query. `None` means the
+        // category does not exist yet (no review has ever been written), in which
+        // case there is nothing to exclude.
+        let reviews_id: Option<Uuid> = category_map
+            .iter()
+            .find(|(_, (slug, _))| slug == crate::usecases::category_usecase::REVIEWS_CATEGORY_SLUG)
+            .map(|(id, _)| *id);
+
         // Personalized feed: filter by watched/muted when the user is logged in.
-        let feed_ids = if let Some(actor) = actor {
+        let (feed_ids, watches_reviews) = if let Some(actor) = actor {
             let (watched, muted) = tokio::try_join!(
                 self.users.get_watched_categories(actor.id),
                 self.users.get_muted_categories(actor.id),
             )?;
 
             let had_watched = !watched.is_empty();
+            // Watching the reviews category is a deliberate opt-in, so it overrides
+            // the blanket exclusion applied further down. Without this, a user who
+            // went looking for that toggle and switched it on would see no effect —
+            // the worst kind of setting.
+            let watches_reviews = reviews_id.is_some_and(|id| watched.contains(&id));
 
             // watched takes priority — show only watched (minus muted) if any are set.
             // fall back to all visible categories minus muted when no watched set.
@@ -338,16 +385,17 @@ impl ThreadUseCase {
             // Fallback to all visible only when there was no effective personalization
             // (no watched set, or all watched categories became invisible/deleted).
             // Never fall back when the user deliberately muted all their watched categories.
-            if filtered.is_empty() && !has_visible_watched {
+            let ids = if filtered.is_empty() && !has_visible_watched {
                 category_map.keys()
                     .cloned()
                     .filter(|id| !muted.contains(id))
                     .collect()
             } else {
                 filtered
-            }
+            };
+            (ids, watches_reviews)
         } else {
-            visible_ids
+            (visible_ids, false)
         };
 
         // Final safety fallback: if every visible category is muted by a guest-path
@@ -358,12 +406,26 @@ impl ThreadUseCase {
             feed_ids
         };
 
-        let filter = ThreadFilter { sort };
-        // Only cache the count for the guest feed, whose category set is stable. A
-        // logged-in user's feed is personalized (watched/muted), so its count is not
-        // shared and not worth caching — pass None to compute it normally.
+        // Reviews are catalogue content and arrive at products × buyers rate, so
+        // they would crowd out discussion exactly as the catalogue succeeds.
+        // Applied after the fallbacks above so neither reintroduces the category.
+        // `list_feed` treats an empty id list as an empty result, not
+        // "unfiltered", so this can never widen the query.
+        let feed_ids: Vec<Uuid> = match reviews_id {
+            Some(id) if !watches_reviews => {
+                feed_ids.into_iter().filter(|c| *c != id).collect()
+            }
+            _ => feed_ids,
+        };
+
+        let filter = ThreadFilter { sort, filter: feed_filter };
+        // Guest feed only — a logged-in feed is personalized, so its count is not
+        // shared. The key carries `nr` ("no reviews") because excluding reviews
+        // changed the category set: reusing the old key would serve a total
+        // counting threads the list no longer contains. Keyed on filter, not
+        // sort, since the total is a property of the row set.
         let count_key = (actor.is_none())
-            .then(|| format!("threads:count:feed:guest:{}", filter.sort.as_str()));
+            .then(|| format!("threads:count:feed:guest:nr:{}", filter.filter.as_str()));
         let cached_total = match &count_key {
             Some(k) => self.read_cached_count(k).await,
             None => None,
@@ -448,13 +510,14 @@ impl ThreadUseCase {
         actor: Option<&AuthUser>,
         tag_slug: &str,
         sort: ThreadSort,
+        feed_filter: ThreadFeedFilter,
         page: u64,
         per_page: u64,
     ) -> Result<(Vec<Thread>, u64), AppError> {
         let category_map = self.visible_category_map(actor).await?;
         let visible_ids: Vec<Uuid> = category_map.keys().cloned().collect();
         let per_page = per_page.min(self.max_threads_per_page().await);
-        let filter = ThreadFilter { sort };
+        let filter = ThreadFilter { sort, filter: feed_filter };
         let (mut threads, total) = self
             .threads
             .list_by_tag(tag_slug, &visible_ids, &filter, page, per_page)
@@ -553,6 +616,21 @@ impl ThreadUseCase {
         Ok(thread)
     }
 
+    /// A live thread's id, from its slug. No side effects, no authorization.
+    ///
+    /// Deliberately NOT `get_by_slug`, which records a view and enforces
+    /// category visibility — right for reading, wrong for a mod action, where it
+    /// would count as a page view and refuse on the read rule instead of the
+    /// action's own.
+    #[tracing::instrument(skip(self), fields(slug = %slug))]
+    pub async fn id_for_slug(&self, slug: &str) -> Result<Uuid, AppError> {
+        let thread = self.threads.find_by_slug(slug).await?.or_not_found()?;
+        if thread.status == ThreadStatus::Deleted {
+            return Err(AppError::NotFound);
+        }
+        Ok(thread.id)
+    }
+
     #[tracing::instrument(skip(self), fields(thread_id = %id))]
     pub async fn get_by_id(&self, id: Uuid) -> Result<Thread, AppError> {
         let thread = self
@@ -566,6 +644,38 @@ impl ThreadUseCase {
         Ok(thread)
     }
 
+    /// Latest reviews across the whole catalogue, at most one per product.
+    ///
+    /// Feeds the homepage panel that replaces reviews in the discussion feed: the
+    /// feed no longer carries them, so this is how a new review still reaches the
+    /// front page. See [`ThreadRepository::list_latest_reviews`] for why the
+    /// per-product collapse happens in SQL.
+    pub async fn latest_reviews(&self, limit: u64) -> Result<Vec<Thread>, AppError> {
+        self.threads.list_latest_reviews(limit).await
+    }
+
+    /// Author-enriched review threads for one product (public — newest first).
+    pub async fn list_reviews_for_product(
+        &self,
+        product_id: Uuid,
+        limit: u64,
+    ) -> Result<Vec<Thread>, AppError> {
+        self.threads.list_by_product(product_id, limit).await
+    }
+
+    /// This author's existing review of the product, if they have written one.
+    ///
+    /// Lets the product page offer "edit your review" instead of a Write button
+    /// that would 409 — the one-review-per-author rule made visible before the
+    /// user commits to filling in a form.
+    pub async fn find_review_by_author(
+        &self,
+        product_id: Uuid,
+        author_id: Uuid,
+    ) -> Result<Option<Thread>, AppError> {
+        self.threads.find_review_by_author(product_id, author_id).await
+    }
+
     #[tracing::instrument(skip(self, actor, cmd), fields(user_id = %actor.id, category_id = %cmd.category_id))]
     pub async fn create(&self, actor: &AuthUser, cmd: CreateThreadCmd) -> Result<Thread, AppError> {
         let category = self
@@ -574,12 +684,26 @@ impl ThreadUseCase {
             .await?
             .or_not_found()?;
 
-        PermissionChecker::can_create_post(actor, &category)?;
+        PermissionChecker::can_create_thread(actor, &category)?;
 
         if !validate_thread_title(&cmd.title) {
-            return Err(AppError::unprocessable(
-                "Thread title must be 5–255 characters",
-            ));
+            return Err(AppError::invalid("thread_title_length"));
+        }
+
+        // One review per author per product. `uq_threads_product_author` is the
+        // real guarantee — this check exists so the caller gets a 409 it can act
+        // on rather than an opaque unique-violation surfacing as a 500. The race
+        // between the two is fine: the index still wins, and losing it costs a
+        // failed insert, not a duplicate rating.
+        if let Some(product_id) = cmd.product_id {
+            if self
+                .threads
+                .find_review_by_author(product_id, actor.id)
+                .await?
+                .is_some()
+            {
+                return Err(AppError::Conflict("product_already_reviewed".to_string()));
+            }
         }
 
         // Pre-validate tag permissions before creating the thread to avoid partial creation:
@@ -633,6 +757,7 @@ impl ThreadUseCase {
                 author_id: actor.id,
                 title: cmd.title,
                 slug,
+                product_id: cmd.product_id,
             })
             .await?;
 
@@ -711,9 +836,7 @@ impl ThreadUseCase {
         }
 
         if !validate_thread_title(&title) {
-            return Err(AppError::unprocessable(
-                "Thread title must be 5–255 characters",
-            ));
+            return Err(AppError::invalid("thread_title_length"));
         }
 
         self.threads
@@ -764,8 +887,14 @@ impl ThreadUseCase {
             let tag = match self.tags.find_by_slug(&tag_slug).await? {
                 Some(t) => t,
                 None => {
+                    // Refused, not skipped. `create` returns this same error for
+                    // the same situation; this path used to `continue`, so
+                    // editing a thread's tags silently dropped every new one and
+                    // reported success — the user saw their chips vanish on
+                    // reload with nothing having said why, and got a different
+                    // answer here than when creating the same thread.
                     if !actor.has_perm(perm::TAG_CREATE) {
-                        continue;
+                        return Err(AppError::forbidden("tag_create_permission_required"));
                     }
                     self.tags
                         .create(ferum_domain::models::tag::NewTag {
@@ -853,16 +982,11 @@ impl ThreadUseCase {
     }
 
     /// Un-publishes every post attachment the thread's posts still reference.
+    /// Deleting a thread only flips its own status, so without this the images
+    /// stay publicly servable.
     ///
-    /// Deleting a thread only flips the thread's own status; its post rows are
-    /// left intact, so without this their images would stay publicly servable
-    /// after the thread containing them is gone.
-    ///
-    /// Reachable only once per thread — `delete_by_slug` rejects an already
-    /// deleted thread — so these decrements cannot be applied twice. As in
-    /// `PostUseCase`, a count reaching zero un-publishes the blob but never
-    /// deletes it, and bookkeeping failures are logged rather than failing the
-    /// delete the user actually asked for.
+    /// Reachable once per thread (`delete_by_slug` rejects an already-deleted
+    /// one), so decrements cannot double-apply.
     async fn release_attachment_refs(&self, thread_id: Uuid) {
         let contents = match self.posts.content_md_by_thread(thread_id).await {
             Ok(c) => c,
@@ -989,9 +1113,7 @@ impl ThreadUseCase {
             .await?
             .or_not_found()?;
         if best_post.thread_id != id {
-            return Err(AppError::unprocessable(
-                "best_answer must belong to this thread",
-            ));
+            return Err(AppError::invalid("best_answer_wrong_thread"));
         }
 
         // Idempotent no-op if this exact answer is already marked as best — avoids
@@ -1065,27 +1187,37 @@ impl ThreadUseCase {
         thread_id: Uuid,
         data: bytes::Bytes,
         content_type: String,
+        crop: Option<crate::ports::CropRect>,
     ) -> Result<String, AppError> {
         PermissionChecker::can_upload(actor)?;
 
         if !validate_image_content_type(&content_type) || !validate_image_magic(&data) {
-            return Err(AppError::unprocessable(
-                "thumbnail must be jpeg, png, webp, or gif",
-            ));
+            return Err(AppError::invalid("thumbnail_invalid_type"));
         }
         if data.len() > MAX_THUMBNAIL_BYTES {
-            return Err(AppError::unprocessable(
-                "thumbnail exceeds 10 MB size limit",
-            ));
+            return Err(AppError::invalid_with("thumbnail_too_large", [("limit_mb", as_mb(MAX_THUMBNAIL_BYTES).into())]));
         }
 
         let thread = self.find_live_thread(thread_id).await?;
         Self::require_author_or_mod(actor, &thread)?;
 
+        // After the ownership check, so a stranger cannot spend the server's
+        // image-processing permits on a thread that is not theirs.
+        let (data, content_type) = crate::image_pipeline::apply(
+            self.images.as_ref(),
+            data,
+            content_type,
+            ImageTarget::Thumbnail,
+            crop,
+        )
+        .await?;
+
+        let size = data.len() as i64;
         let key = cas_key("thumbnails", &data, &content_type);
 
+        self.storage.put(&key, data, &content_type).await?;
         self.stored_files
-            .upsert_and_ref(&key, &content_type, &data, data.len() as i64, Some(actor.id))
+            .upsert_and_ref(&key, &content_type, size, Some(actor.id))
             .await?;
 
         // Release old ref
@@ -1113,7 +1245,7 @@ impl ThreadUseCase {
             }
         }
 
-        Ok(format!("/files/{key}"))
+        Ok(crate::ports::file_url(&key))
     }
 
     #[tracing::instrument(skip(self, actor), fields(user_id = %actor.id, thread_id = %thread_id))]
@@ -1144,4 +1276,6 @@ pub struct CreateThreadCmd {
     pub title: String,
     pub content_md: String,
     pub tag_names: Vec<String>,
+    /// Optional product link — makes the thread a structured product review.
+    pub product_id: Option<Uuid>,
 }

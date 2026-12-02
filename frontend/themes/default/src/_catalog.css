@@ -1,0 +1,433 @@
+
+/* ══════════════════════════════════════════════════════════════════════
+   Interior-review / catalog UI
+   Product catalog cards, product-detail gallery, review rating inputs,
+   star histogram, and the home review widgets (stat band + top-rated shelf).
+   ══════════════════════════════════════════════════════════════════════ */
+
+/* ── Catalog product card ─────────────────────────────────────────── */
+.fr-product-card {
+  display: block;
+  height: 100%;
+  background: var(--bs-body-bg);
+  border: 1px solid var(--bs-border-color);
+  border-radius: var(--bs-border-radius);
+  overflow: hidden;
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease, transform 0.12s ease;
+}
+.fr-product-card:hover {
+  border-color: var(--ferum-primary);
+  box-shadow: var(--bs-box-shadow-sm);
+  transform: translateY(-2px);
+  text-decoration: none;
+  color: inherit;
+}
+.fr-product-thumb {
+  aspect-ratio: 4 / 3;
+  background: var(--bs-tertiary-bg);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--bs-tertiary-color);
+}
+.fr-product-thumb img { width: 100%; height: 100%; object-fit: cover; }
+/* No-photo state: drop the tall 4:3 box so it reads as a modest placeholder. */
+.fr-product-thumb--empty {
+  aspect-ratio: auto;
+  min-height: 160px;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+.fr-product-card-body { padding: 0.5rem 0.625rem; }
+.fr-product-name {
+  font-weight: 600;
+  font-size: 0.85rem;
+  color: var(--bs-body-color);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fr-product-meta { font-size: 0.75rem; color: var(--bs-secondary-color); }
+.fr-product-price { font-size: 0.78rem; color: var(--bs-body-color); font-weight: 500; }
+.fr-rating-line { font-size: 0.72rem; }
+.fr-rating { white-space: nowrap; }
+
+/* ── Review chip (pill) ───────────────────────────────────────────── */
+.fr-review-chip {
+  display: inline-block;
+  font-size: 0.62rem;
+  padding: 0.1rem 0.4rem;
+  border-radius: 999px;
+  background: var(--bs-tertiary-bg);
+  border: 1px solid var(--bs-border-color);
+  color: var(--bs-secondary-color);
+}
+
+/* Most `.fr-review-chip` instances are inert (the product-type badge, a
+   review card's per-dimension scores) — this modifier is for the few that are
+   genuinely links (a product's material chips, into /catalog?material_id=),
+   so a clickable chip gives the same hover feedback as `.fr-category-pill`
+   elsewhere instead of looking identical to its non-clickable neighbours. */
+.fr-review-chip--link {
+  transition: background 0.1s, color 0.1s;
+}
+.fr-review-chip--link:hover {
+  background: var(--fr-nav-hover-bg);
+  color: var(--bs-body-color);
+}
+
+/* ── Filter bar inside a panel (catalog) ──────────────────────────── */
+.fr-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+/* Match the 36px min-height the theme gives .btn-sm so inputs, selects and the
+   submit button line up as one even row. */
+.fr-filter-bar .form-control,
+.fr-filter-bar .form-select { min-height: 36px; }
+
+/* Added by ferum-page-product.js once it confirms it can auto-submit the
+   sort/filter form on change — keeps the button (and full no-JS fallback)
+   in the markup while removing the redundant extra click for JS users. */
+.fr-filter-bar--auto button[type="submit"] { display: none; }
+
+/* Product-page management menu trigger (Edit/Delete) — a quiet secondary
+   control, not a competing button next to the H1. "Quiet" still needs a
+   visible resting affordance, though: fully transparent-until-hover reads as
+   invisible rather than subtle, especially for a 3-dot glyph with almost no
+   ink of its own. A faint permanent circle gives it a discoverable shape at
+   rest; hover/focus only deepens the same fill. */
+.btn-icon-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--bs-border-radius);
+  color: var(--bs-secondary-color);
+  background: var(--bs-tertiary-bg);
+}
+.btn-icon-ghost:hover,
+.btn-icon-ghost:focus-visible {
+  color: var(--bs-body-color);
+  background: var(--bs-secondary-bg);
+  border-color: var(--bs-border-color);
+}
+
+/* ── Star distribution histogram ──────────────────────────────────── */
+.fr-histo-row { display: flex; align-items: center; gap: 0.5rem; font-size: 0.72rem; }
+.fr-histo-label { width: 2.6rem; color: var(--bs-secondary-color); white-space: nowrap; }
+.fr-histo-count { width: 2.2rem; text-align: end; color: var(--bs-secondary-color); }
+
+/* ── Rating panel (product page) ──────────────────────────────────── */
+
+/* Headline score. The stars and the number carry the same value, so the
+   number is what gets the weight — the stars are the at-a-glance shape. */
+
+.fr-rating-headline {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  font-size: 1.05rem;
+  line-height: 1.2;
+}
+
+.fr-rating-score {
+  font-size: 1.5rem;
+  font-weight: 700;
+  color: var(--bs-body-color);
+}
+
+/* "/5" stays subordinate: it is the scale, not the reading. */
+
+.fr-rating-max {
+  font-size: 0.875rem;
+  font-weight: 400;
+  color: var(--bs-secondary-color);
+}
+
+/* Section label inside a panel body. Separates the two charts in the rating
+   panel, which use different scales (% of reviewers vs score out of 5) and
+   would otherwise read as one continuous series. */
+
+.fr-subhead {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--bs-tertiary-color);
+  margin-bottom: 0.375rem;
+}
+
+/* ── Star rating input (new-thread review block) ──────────────────── */
+.fr-star-input { display: inline-flex; align-items: center; gap: 0; }
+.fr-star-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.75rem;            /* 44px — meets the mobile tap-target minimum */
+  height: 2.75rem;
+  background: none;
+  border: 0;
+  padding: 0;
+  font-size: 1.4rem;
+  line-height: 1;
+  cursor: pointer;
+  color: inherit;
+  transition: transform 0.1s ease;
+}
+/* Muted outline until picked, warm gold once painted (JS swaps fa-regular↔fa-solid) */
+.fr-star-btn .fa-regular { color: var(--bs-border-color); }
+.fr-star-btn .fa-solid   { color: #f5a623; }
+.fr-star-btn:hover { transform: scale(1.12); }
+.fr-star-btn:focus-visible {
+  outline: 2px solid var(--ferum-primary);
+  outline-offset: -3px;
+  border-radius: 8px;
+}
+.fr-star-input--lg .fr-star-btn { width: 3rem; height: 3rem; font-size: 1.7rem; }
+.fr-rate-label { font-size: 0.875rem; font-weight: 500; color: var(--bs-body-color); }
+.fr-rate-overall .fr-rate-label { min-width: 5.5rem; font-weight: 600; }
+.fr-rate-row { flex-wrap: wrap; }
+.fr-rate-row .fr-rate-label { flex-shrink: 0; }
+.fr-rate-hint { min-width: 6.5rem; }
+
+/* ── Staged photo thumbnails (product forms) ──────────────────────── */
+/* Used by the public add-product dialog and the admin catalogue modal for
+   photos picked but not yet uploaded, and for a saved product's gallery. */
+.fr-thumb {
+  position: relative;
+  width: 72px;
+  height: 72px;
+  flex: 0 0 auto;
+}
+
+.fr-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border: 1px solid var(--bs-border-color);
+  border-radius: var(--bs-border-radius);
+  background: var(--bs-tertiary-bg);
+}
+
+/* Deliberately not a `.btn`: the theme floors every button at a 36–44px
+   min-height, which an inline `height` cannot override — that is what turned
+   this control into a tall red pill hanging off the corner of the image. As
+   its own element it can be the small round badge it should be. */
+.fr-thumb-remove {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  font-size: 0.6875rem;
+  line-height: 1;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.55);
+  cursor: pointer;
+  transition: background-color 0.12s ease, transform 0.12s ease;
+}
+
+.fr-thumb-remove:hover { background: var(--bs-danger); transform: scale(1.1); }
+
+.fr-thumb-remove:focus-visible {
+  background: var(--bs-danger);
+  outline: 2px solid var(--ferum-primary);
+  outline-offset: 1px;
+}
+
+/* A 44px tap target without a 44px dot: the visible badge stays small and an
+   invisible pseudo-element carries the touch area. */
+@media (pointer: coarse) {
+  .fr-thumb-remove::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: var(--fr-tap-target);
+    height: var(--fr-tap-target);
+    transform: translate(-50%, -50%);
+  }
+}
+
+/* ── Home: product shelf ("top rated") ────────────────────────────────
+   A responsive grid at every width — it wraps, it never scrolls sideways.
+
+   At rest the shelf is clipped to one row plus a slice of the next, by height —
+   NOT by hiding overflow cards with `:nth-child`. Two reasons the height clip
+   won:
+
+   1. The visible slice IS the affordance. A row cut mid-card tells the reader
+      there is more far better than any button can, because they see the product
+      images continue past the fold. Cards removed with `display:none` leave a
+      clean edge that looks like the end of the content.
+   2. `display:none` made the count state-dependent. JS had to measure which
+      cards were hidden, which only works while collapsed — and measuring at the
+      wrong moment during a collapse zeroed the count and made the control
+      vanish. With a height clip every card is always in flow, so the count is
+      just `cards - columns`: true in either state, impossible to race.
+
+   The clip height is set inline by productShelf() (ferum-page-home.js) from
+   measured geometry, since row height depends on the card's content and images.
+   Without JS no clip is applied and the whole grid shows — content is never
+   locked away behind a script that failed to load. */
+.fr-shelf {
+  display: grid;
+  gap: 0.6rem;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.fr-shelf-card { flex: initial; }
+
+@media (min-width: 768px) {
+  .fr-shelf { gap: 0.75rem; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (min-width: 992px) {
+  .fr-shelf { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (min-width: 1400px) {
+  .fr-shelf { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+}
+
+/* Collapsed — overflow cards are removed from flow, not clipped.
+   productShelf() puts this class on every card from index `columns` onward, so
+   the shelf resolves to exactly one row with no arithmetic involved. Clipping
+   the container to a measured height was tried first and leaked a few pixels of
+   the next row above the control: that cut is a sum of row height, paddings and
+   gap, all of which shift per breakpoint and carry subpixel error, so it was
+   only ever approximately right. This is exact everywhere.
+
+   Deliberately no fade/peek either. The button below already says there is more
+   AND says how many, so a fading slice was a second, weaker voice for the same
+   message — and it made the shelf look broken whenever the next row held a
+   single card beside empty columns. */
+/* Two classes on purpose. The card also carries Bootstrap's `.card`, which sets
+   `display:flex` at the same specificity — so a single-class rule here would win
+   only because this sheet happens to load after bootstrap.min.css. That is a
+   coincidence of link order, not a guarantee, and a theme that loads its own CSS
+   differently would silently un-hide every overflow card. */
+.fr-shelf .fr-shelf-card--hidden {
+  display: none;
+}
+
+/* ── Show-more control ────────────────────────────────────────────────
+   Sits at the bottom edge of the shelf, on the seam where the grid is cut off,
+   so the arrow points at the rows it reveals. It deliberately does NOT live in
+   the section header: a chevron up there is already spoken for — /forum uses it
+   to collapse a section — and the same icon meaning two different things in one
+   app is worse than no icon at all.
+
+   The control removes itself when the catalogue is smaller than one row (see
+   productShelf() in ferum-page-home.js), so it never offers to reveal nothing. */
+.fr-shelf-more { display: block; }
+
+/* A full-width strip, not a bordered chip. The chip version carried the same
+   `btn-outline-secondary` chrome as "view all" in the header — two identical
+   buttons in one panel meaning different things (expand in place vs. leave the
+   page), which costs the reader a beat to tell apart every time.
+   Dropping to a ghost strip settles it: the header keeps the only bordered
+   button, and this reads as "the bottom edge of this panel is actionable".
+   It also lands the biggest possible target on the shortest path — directly
+   under the fade, spanning the panel — without putting the click handler ON the
+   faded row, whose cards are real product links that a handler there would
+   hijack. Carries no `btn` class, so every visual comes from here. */
+.fr-shelf-more-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  width: 100%;
+  min-height: var(--fr-tap-target, 44px);
+  padding: 0.75rem 1rem;
+  border: 0;
+  border-top: 1px solid var(--bs-border-color);
+  border-radius: 0;
+  background: transparent;
+  color: var(--bs-secondary-color);
+  font-family: inherit;
+  font-size: 0.875rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.fr-shelf-more-btn:hover {
+  background: var(--bs-tertiary-bg);
+  color: var(--bs-body-color);
+}
+
+/* Inset so the ring is not clipped by .fr-feed's overflow:hidden. */
+.fr-shelf-more-btn:focus-visible {
+  outline: 2px solid var(--ferum-primary);
+  outline-offset: -2px;
+}
+
+.fr-shelf-more-icon { transition: transform 0.2s; }
+.fr-shelf-more-icon--up { transform: rotate(180deg); }
+
+/* The product name is the differentiator and its tail carries the variant
+   ("… bọc nỉ Scandinavian 3 chỗ"), so it gets two lines rather than one
+   truncated one. Two is a cap, not a reservation: a short name stays short. */
+.fr-shelf-card-name {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* ── Home: market-data stat band ──────────────────────────────────── */
+.fr-stat-band { display: flex; flex-wrap: wrap; align-items: center; }
+.fr-stat-band-item {
+  flex: 1 1 0;
+  min-width: 5rem;
+  text-align: center;
+  padding: 0 0.75rem;
+}
+.fr-stat-band-item + .fr-stat-band-item { border-left: 1px solid var(--bs-border-color); }
+
+/* ── Product detail: thumbnail gallery ────────────────────────────── */
+.pdp-thumbs { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.pdp-thumb {
+  width: 64px;
+  height: 64px;
+  padding: 0;
+  border: 2px solid var(--bs-border-color);
+  border-radius: var(--bs-border-radius-sm);
+  overflow: hidden;
+  background: var(--bs-tertiary-bg);
+  cursor: pointer;
+  transition: border-color 0.12s ease;
+}
+.pdp-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.pdp-thumb:hover { border-color: var(--bs-secondary-color); }
+.pdp-thumb.is-active { border-color: var(--ferum-primary); }
+.pdp-thumb:focus-visible { outline: 2px solid var(--ferum-primary); outline-offset: 2px; }
+
+/* ── Product detail: review highlights summary ────────────────────── */
+.fr-highlight-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.4rem 0.75rem;
+  border-radius: 999px;
+  font-size: 0.85rem;
+  line-height: 1.2;
+}
+.fr-highlight-pill i { font-size: 0.8rem; }
+.fr-highlight-pill .fr-highlight-val { font-weight: 700; }

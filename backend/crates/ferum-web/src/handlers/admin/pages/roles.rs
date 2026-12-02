@@ -14,6 +14,7 @@ use crate::view_models::page_context::{CurrentUserCtx, PermissionCtx, RoleCtx};
 pub async fn roles(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
+    Extension(req_locale): Extension<crate::middleware::locale::RequestLocale>,
 ) -> Result<impl IntoResponse, PageError> {
     let auth_user = require_page_auth(auth_user)?;
     require_admin(&auth_user)?;
@@ -37,17 +38,21 @@ pub async fn roles(
         .collect();
 
     let mut ctx = Context::new();
-    ctx.insert("site", &site_ctx(&state).await);
-    ctx.insert("current_user", &CurrentUserCtx::from(&auth_user));
+    ctx.insert("site", &site_ctx(&state, &req_locale.locale).await);
+    ctx.insert(
+        "current_user",
+        &crate::handlers::pages::with_viewer_timezone(&state, &auth_user, CurrentUserCtx::from(&auth_user)).await,
+    );
     ctx.insert("roles", &roles_ctx);
 
-    render_admin(&state, "admin/roles/list.html", &ctx).await
+    render_admin(&state, &req_locale, "admin/roles/list.html", ctx).await
 }
 
 #[tracing::instrument(skip(state, auth_user), fields(role_id = %id))]
 pub async fn role_detail(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
+    Extension(req_locale): Extension<crate::middleware::locale::RequestLocale>,
     Path(id): Path<uuid::Uuid>,
 ) -> Result<impl IntoResponse, PageError> {
     let auth_user = require_page_auth(auth_user)?;
@@ -103,26 +108,33 @@ pub async fn role_detail(
     let permission_groups: Vec<PermGroupCtx> = group_order
         .into_iter()
         .map(|name| PermGroupCtx {
-            permissions: group_map[&name].iter().map(|p| (*p).clone()).collect(),
+            permissions: group_map
+                .get(&name)
+                .map(|g| g.iter().map(|p| (*p).clone()).collect())
+                .unwrap_or_default(),
             name,
         })
         .collect();
 
     let mut ctx = Context::new();
-    ctx.insert("site", &site_ctx(&state).await);
-    ctx.insert("current_user", &CurrentUserCtx::from(&auth_user));
+    ctx.insert("site", &site_ctx(&state, &req_locale.locale).await);
+    ctx.insert(
+        "current_user",
+        &crate::handlers::pages::with_viewer_timezone(&state, &auth_user, CurrentUserCtx::from(&auth_user)).await,
+    );
     ctx.insert("role", &role_ctx);
     ctx.insert("permissions", &perms_ctx);
     ctx.insert("role_permission_ids", &role_perm_ids);
     ctx.insert("role_perm_keys", &role_perm_keys);
     ctx.insert("permission_groups", &permission_groups);
 
-    render_admin(&state, "admin/roles/detail.html", &ctx).await
+    render_admin(&state, &req_locale, "admin/roles/detail.html", ctx).await
 }
 
 pub async fn permissions(
     State(state): State<AppState>,
     Extension(auth_user): Extension<Option<AuthUser>>,
+    Extension(req_locale): Extension<crate::middleware::locale::RequestLocale>,
 ) -> Result<impl IntoResponse, PageError> {
     let auth_user = require_page_auth(auth_user)?;
     require_admin(&auth_user)?;
@@ -160,9 +172,12 @@ pub async fn permissions(
         .collect();
 
     let mut ctx = Context::new();
-    ctx.insert("site", &site_ctx(&state).await);
-    ctx.insert("current_user", &CurrentUserCtx::from(&auth_user));
+    ctx.insert("site", &site_ctx(&state, &req_locale.locale).await);
+    ctx.insert(
+        "current_user",
+        &crate::handlers::pages::with_viewer_timezone(&state, &auth_user, CurrentUserCtx::from(&auth_user)).await,
+    );
     ctx.insert("permission_groups", &permission_groups);
 
-    render_admin(&state, "admin/permissions.html", &ctx).await
+    render_admin(&state, &req_locale, "admin/permissions.html", ctx).await
 }

@@ -1,3 +1,9 @@
+//! Optional example data for the setup wizard checkbox — demo users, threads,
+//! posts, catalogue. Behind the `bulk_seed` feature.
+//!
+//! Distinct from `system_seed_service`, which seeds what the app CANNOT run
+//! without and runs on every startup. Nothing here is required.
+
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use sea_orm::{
@@ -9,18 +15,26 @@ use sea_orm::{
 use uuid::{uuid, Uuid};
 
 use crate::entities::{
-    categories::{self, PostPolicy, ViewPolicy},
-    notifications::{self, NotificationKind},
-    posts,
-    reactions::{self, ReactionKind},
-    tags, thread_tags,
-    threads::{self, ThreadStatus},
-    user_preferences,
-    user_roles,
-    users::{self, TrustLevel},
+    categories, notifications, posts, reactions,
+    // Codegen puts every PostgreSQL enum type in one module rather than beside
+    // the table that happens to use it, since several are shared.
+    sea_orm_active_enums::{
+        NotificationKind, PostPolicy, ReactionKind, ThreadStatus, TrustLevel, ViewPolicy,
+    },
+    tags, thread_tags, threads, user_preferences, user_roles, users,
 };
 use ferum_application::ports::BulkSeedService;
 use ferum_application::shared::AppError;
+
+/// `table[n % table.len()]` — the cycling lookup every generator below uses.
+///
+/// `None` only for an empty table, which is also the `% 0` that would panic on
+/// the *division* before any bounds check could speak. One call reports both
+/// hazards as the same absence, and callers turn it into "generate one fewer
+/// demo row" rather than into a panicked setup wizard.
+fn cycle<T>(table: &[T], n: usize) -> Option<&T> {
+    table.get(n.checked_rem(table.len())?)
+}
 
 // Fixed UUIDs for example seed users (moderator, alice, bob).
 // The admin user's real ID is passed in at runtime.
@@ -61,6 +75,22 @@ const POST_RUST_GO_2: Uuid = uuid!("30000000-0000-0000-0000-000000000010");
 const POST_RUST_GO_3: Uuid = uuid!("30000000-0000-0000-0000-000000000011");
 const POST_DARK_1: Uuid = uuid!("30000000-0000-0000-0000-000000000012");
 const POST_DARK_2: Uuid = uuid!("30000000-0000-0000-0000-000000000013");
+
+// Furniture-review demo (products + one full review) — showcases the catalog.
+const P_SOFA: Uuid = uuid!("60000000-0000-0000-0000-000000000001");
+const P_TABLE: Uuid = uuid!("60000000-0000-0000-0000-000000000002");
+const P_MDF: Uuid = uuid!("60000000-0000-0000-0000-000000000003");
+const BRAND_NHA_XINH: Uuid = uuid!("61000000-0000-0000-0000-000000000001");
+const BRAND_HOA_PHAT: Uuid = uuid!("61000000-0000-0000-0000-000000000002");
+const TH_SOFA_REVIEW: Uuid = uuid!("21000000-0000-0000-0000-000000000001");
+const POST_SOFA_REVIEW: Uuid = uuid!("31000000-0000-0000-0000-000000000001");
+
+// Moderation demo — fixed ids so re-running the seed cannot pile up duplicate
+// reports on the same post.
+const REPORT_SPAM: Uuid = uuid!("50000000-0000-0000-0000-000000000001");
+const REPORT_RUDE: Uuid = uuid!("50000000-0000-0000-0000-000000000002");
+const REPORT_THREAD: Uuid = uuid!("50000000-0000-0000-0000-000000000003");
+const REPORT_DISMISSED: Uuid = uuid!("50000000-0000-0000-0000-000000000004");
 
 const BULK_THREAD_TITLE_PREFIXES: [&str; 10] = [
     "What do you think about",
@@ -152,6 +182,13 @@ impl BulkSeedService for PgBulkSeedService {
         self.sync_bulk_thread_stats().await?;
         self.seed_bulk_reactions().await?;
         self.seed_bulk_notifications().await?;
+        self.seed_materials().await?;
+        self.seed_brands().await?;
+        self.seed_furniture_demo(admin_id).await?;
+        self.seed_moderation_demo(admin_id).await?;
+        self.seed_social_demo(admin_id).await?;
+        // Last: every post that counts towards a total has been written by now.
+        self.sync_user_post_counts().await?;
 
         Ok(())
     }
@@ -173,7 +210,12 @@ impl PgBulkSeedService {
                     password_hash: Set(Some(hash.into())),
                     trust_level: Set(TrustLevel::Member),
                     trust_score: Set(80),
-                    post_count: Set(2), // POST_INTRO_1, POST_FAV_LANG_3
+                    // post_count is left at its default here and for every other
+                    // seeded user: `sync_user_post_counts` derives it from the
+                    // posts actually written, at the end of the run. A
+                    // hand-maintained number goes stale the moment a seed step
+                    // is added, and a profile that claims 5 posts above a list
+                    // of 3 is a bug report waiting to happen.
                     ..Default::default()
                 },
                 users::ActiveModel {
@@ -185,7 +227,6 @@ impl PgBulkSeedService {
                     password_hash: Set(Some(hash.into())),
                     trust_level: Set(TrustLevel::Member),
                     trust_score: Set(40),
-                    post_count: Set(5), // POST_WELCOME_2, POST_INTRO_2, POST_FAV_LANG_1, POST_RUST_GO_2, POST_DARK_1
                     ..Default::default()
                 },
                 users::ActiveModel {
@@ -197,7 +238,6 @@ impl PgBulkSeedService {
                     password_hash: Set(Some(hash.into())),
                     trust_level: Set(TrustLevel::Basic),
                     trust_score: Set(10),
-                    post_count: Set(3), // POST_WELCOME_3, POST_FAV_LANG_2, POST_RUST_GO_1
                     ..Default::default()
                 },
             ],
@@ -584,7 +624,7 @@ impl PgBulkSeedService {
     async fn seed_user_roles(&self, admin_id: Uuid) -> Result<(), AppError> {
         use crate::entities::roles;
 
-        // Fetch role IDs from DB (seeded by migration 014 create_rbac)
+        // Fetch role IDs from DB (written by PgSystemSeedService at startup)
         let all_roles = roles::Entity::find()
             .all(&self.db)
             .await
@@ -714,17 +754,16 @@ impl PgBulkSeedService {
         ];
 
         let rows: Vec<users::ActiveModel> = (1usize..=1000)
-            .map(|i| users::ActiveModel {
+            .filter_map(|i| Some(users::ActiveModel {
                 username: Set(format!("user_{i}")),
                 email: Set(format!("user_{i}@ferum.local")),
                 is_email_verified: Set(true),
                 display_name: Set(Some(format!("User {i}"))),
                 password_hash: Set(Some(hash.into())),
-                trust_level: Set(trust_levels[(i - 1) % 5].clone()),
+                trust_level: Set(cycle(&trust_levels, i - 1)?.clone()),
                 trust_score: Set(((i * 7) % 100) as i32),
-                post_count: Set(((i * 3) % 30) as i32),
                 ..Default::default()
-            })
+            }))
             .collect();
 
         insert_in_chunks::<users::Entity, _>(&self.db, rows, 200).await
@@ -774,8 +813,13 @@ impl PgBulkSeedService {
             .map(|u| u.id)
             .collect();
 
-        let nc = pub_cat_ids.len();
-        let nu = all_user_ids.len();
+        // `cycle` would return `None` for either of these and silently seed zero
+        // rows. Say why instead — an empty forum after ticking the wizard's box
+        // is exactly the moment an operator needs a log line.
+        if pub_cat_ids.is_empty() || all_user_ids.is_empty() {
+            tracing::warn!("no seeded categories or users found; skipping bulk threads");
+            return Ok(());
+        }
         let statuses = [
             ThreadStatus::Open,
             ThreadStatus::Open,
@@ -786,25 +830,25 @@ impl PgBulkSeedService {
         let now = Utc::now().fixed_offset();
 
         let rows: Vec<threads::ActiveModel> = (1usize..=5000)
-            .map(|i| {
+            .filter_map(|i| {
                 let ts = now - Duration::minutes((i * 2) as i64);
-                threads::ActiveModel {
-                    category_id: Set(pub_cat_ids[(i - 1) % nc]),
-                    author_id: Set(all_user_ids[(i - 1) % nu]),
+                Some(threads::ActiveModel {
+                    category_id: Set(*cycle(&pub_cat_ids, i - 1)?),
+                    author_id: Set(*cycle(&all_user_ids, i - 1)?),
                     title: Set(format!(
                         "{} topic {}",
-                        BULK_THREAD_TITLE_PREFIXES[(i - 1) % 10],
+                        cycle(&BULK_THREAD_TITLE_PREFIXES, i - 1)?,
                         (i - 1) % 50 + 1
                     )),
                     slug: Set(format!("bulk-thread-{i}")),
-                    status: Set(statuses[(i - 1) % 5].clone()),
+                    status: Set(cycle(&statuses, i - 1)?.clone()),
                     view_count: Set(((i * 13) % 900) as i32),
                     reply_count: Set(0),
                     last_post_at: Set(Some(ts)),
                     created_at: Set(ts),
                     custom_fields: Set(serde_json::Value::Object(Default::default())),
                     ..Default::default()
-                }
+                })
             })
             .collect();
 
@@ -834,7 +878,10 @@ impl PgBulkSeedService {
             .map(|u| u.id)
             .collect();
 
-        let nu = all_user_ids.len();
+        if all_user_ids.is_empty() {
+            tracing::warn!("no seeded users found; skipping bulk posts");
+            return Ok(());
+        }
         let posts_per_thread: usize = 18;
         let now = Utc::now().fixed_offset();
 
@@ -855,9 +902,14 @@ impl PgBulkSeedService {
                 let author_id = if pi == 0 {
                     *thread_author_id
                 } else {
-                    all_user_ids[(i - 1) % nu]
+                    match cycle(&all_user_ids, i - 1) {
+                        Some(id) => *id,
+                        None => continue,
+                    }
                 };
-                let body = BULK_POST_BODIES[(i - 1) % 10];
+                let Some(body) = cycle(&BULK_POST_BODIES, i - 1) else {
+                    continue;
+                };
                 let content = if pi == 0 {
                     format!("This is the opening post for this discussion. {body}")
                 } else {
@@ -954,8 +1006,10 @@ impl PgBulkSeedService {
             .map(|u| u.id)
             .collect();
 
-        let np = bulk_post_ids.len();
-        let nu = all_user_ids.len();
+        if bulk_post_ids.is_empty() || all_user_ids.is_empty() {
+            tracing::warn!("no seeded posts or users found; skipping bulk reactions");
+            return Ok(());
+        }
         let kinds = [
             ReactionKind::Like,
             ReactionKind::Helpful,
@@ -966,14 +1020,15 @@ impl PgBulkSeedService {
         let mut seen: std::collections::HashSet<(Uuid, Uuid, u8)> = std::collections::HashSet::new();
         let rows: Vec<reactions::ActiveModel> = (1usize..=5000)
             .filter_map(|i| {
-                let post_id = bulk_post_ids[(i * 7) % np];
-                let user_id = all_user_ids[(i * 11) % nu];
+                let post_id = *cycle(&bulk_post_ids, i * 7)?;
+                let user_id = *cycle(&all_user_ids, i * 11)?;
                 let kind_idx = ((i - 1) % 4) as u8;
+                let kind = cycle(&kinds, i - 1)?.clone();
                 if seen.insert((post_id, user_id, kind_idx)) {
                     Some(reactions::ActiveModel {
                         post_id: Set(post_id),
                         user_id: Set(user_id),
-                        kind: Set(kinds[kind_idx as usize].clone()),
+                        kind: Set(kind),
                         ..Default::default()
                     })
                 } else {
@@ -996,7 +1051,10 @@ impl PgBulkSeedService {
             .map(|u| u.id)
             .collect();
 
-        let nu = all_user_ids.len();
+        if all_user_ids.is_empty() {
+            tracing::warn!("no seeded users found; skipping bulk notifications");
+            return Ok(());
+        }
         let kinds = [
             NotificationKind::Reply,
             NotificationKind::Mention,
@@ -1016,10 +1074,10 @@ impl PgBulkSeedService {
         let reaction_names: [&str; 4] = ["like", "helpful", "insightful", "funny"];
 
         let rows: Vec<notifications::ActiveModel> = (1usize..=2000)
-            .map(|i| {
-                let kind = kinds[(i - 1) % 4].clone();
-                let (thread_slug, thread_title) = thread_refs[i % 5];
-                let actor = actor_names[i % 3];
+            .filter_map(|i| {
+                let kind = cycle(&kinds, i - 1)?.clone();
+                let (thread_slug, thread_title) = *cycle(&thread_refs, i)?;
+                let actor = *cycle(&actor_names, i)?;
                 let payload = match kind {
                     NotificationKind::Reply | NotificationKind::Mention => serde_json::json!({
                         "thread_slug":   thread_slug,
@@ -1030,21 +1088,410 @@ impl PgBulkSeedService {
                         "thread_slug":   thread_slug,
                         "thread_title":  thread_title,
                         "actor_username": actor,
-                        "reaction":      reaction_names[i % 4],
+                        "reaction":      cycle(&reaction_names, i)?,
                     }),
                     // System notifications are used for "user followed you" events.
                     _ => serde_json::json!({ "actor_username": actor }),
                 };
-                notifications::ActiveModel {
-                    user_id: Set(all_user_ids[(i * 3) % nu]),
+                Some(notifications::ActiveModel {
+                    user_id: Set(*cycle(&all_user_ids, i * 3)?),
                     kind: Set(kind),
                     payload: Set(payload),
                     is_read: Set(i % 3 == 0),
                     ..Default::default()
-                }
+                })
             })
             .collect();
 
         insert_in_chunks::<notifications::Entity, _>(&self.db, rows, 200).await
+    }
+
+    // ── Reference materials common in the Vietnamese furniture market ──────────
+    // Opt-in starter taxonomy (seeded only when the admin chooses example data).
+    // Production installs start empty and add materials via the admin UI.
+
+    async fn seed_materials(&self) -> Result<(), AppError> {
+        use crate::entities::materials;
+
+        let rows: [(&str, &str, &str); 20] = [
+            ("go-soi", "Gỗ sồi tự nhiên", "wood_natural"),
+            ("go-oc-cho", "Gỗ óc chó", "wood_natural"),
+            ("go-cao-su", "Gỗ cao su", "wood_natural"),
+            ("go-thong", "Gỗ thông", "wood_natural"),
+            ("go-xoan-dao", "Gỗ xoan đào", "wood_natural"),
+            ("mdf-melamine", "MDF phủ Melamine", "wood_engineered"),
+            ("mdf-laminate", "MDF phủ Laminate", "wood_engineered"),
+            ("mdf-veneer", "MDF phủ Veneer", "wood_engineered"),
+            ("hdf", "Gỗ HDF", "wood_engineered"),
+            ("plywood", "Gỗ dán (Plywood)", "wood_engineered"),
+            ("may-tre-dan", "Mây tre đan", "rattan_bamboo"),
+            ("kim-loai-son", "Kim loại sơn tĩnh điện", "metal"),
+            ("inox", "Inox (thép không gỉ)", "metal"),
+            ("vai-ni", "Vải nỉ", "fabric"),
+            ("vai-bo", "Vải bố (canvas)", "fabric"),
+            ("da-that", "Da thật", "leather"),
+            ("da-simili", "Da công nghiệp (simili)", "leather"),
+            ("da-marble", "Đá marble", "stone"),
+            ("kinh-cuong-luc", "Kính cường lực", "glass"),
+            ("nhua-pp", "Nhựa PP", "plastic"),
+        ];
+
+        let models: Vec<materials::ActiveModel> = rows
+            .iter()
+            .map(|(slug, name, category)| materials::ActiveModel {
+                slug: Set((*slug).to_string()),
+                name: Set((*name).to_string()),
+                category: Set((*category).to_string()),
+                ..Default::default()
+            })
+            .collect();
+
+        insert_or_ignore::<materials::Entity, _, _>(&self.db, models).await
+    }
+
+    async fn seed_brands(&self) -> Result<(), AppError> {
+        use crate::entities::brands;
+
+        // Fixed IDs so the demo products below can reference them.
+        let rows: [(Uuid, &str, &str, &str, &str); 5] = [
+            (BRAND_NHA_XINH, "nha-xinh", "Nhà Xinh", "Việt Nam", "Nội thất cao cấp phong cách hiện đại."),
+            (BRAND_HOA_PHAT, "noi-that-hoa-phat", "Nội thất Hòa Phát", "Việt Nam", "Nội thất văn phòng và gia đình phổ thông."),
+            (uuid!("61000000-0000-0000-0000-000000000003"), "an-cuong", "An Cường", "Việt Nam", "Gỗ công nghiệp và vật liệu bề mặt."),
+            (uuid!("61000000-0000-0000-0000-000000000004"), "xuan-hoa", "Xuân Hòa", "Việt Nam", "Nội thất kim loại và gia dụng."),
+            (uuid!("61000000-0000-0000-0000-000000000005"), "baya", "BAYA", "Việt Nam", "Nội thất thiết kế theo phong cách Bắc Âu."),
+        ];
+
+        let models: Vec<brands::ActiveModel> = rows
+            .iter()
+            .map(|(id, slug, name, country, description)| brands::ActiveModel {
+                id: Set(*id),
+                slug: Set((*slug).to_string()),
+                name: Set((*name).to_string()),
+                country: Set(Some((*country).to_string())),
+                description: Set(Some((*description).to_string())),
+                is_verified: Set(true),
+                // `tier` left unset → DB default ('free'); allowed set is free|sponsored.
+                ..Default::default()
+            })
+            .collect();
+
+        insert_or_ignore::<brands::Entity, _, _>(&self.db, models).await
+    }
+
+    // ── Furniture-review demo (catalog + one full review with aggregate stats) ──
+
+    async fn seed_furniture_demo(&self, admin_id: Uuid) -> Result<(), AppError> {
+        use crate::entities::{
+            materials, product_categories, product_materials, product_rating_stats, products,
+            review_ratings, sea_orm_active_enums,
+        };
+        use rust_decimal::Decimal;
+
+        let now = Utc::now().fixed_offset();
+
+        // Catalogue categories come from PgSystemSeedService, which has already
+        // run by the time setup calls this. Looked up by slug rather than by a
+        // fixed UUID because an admin may have edited the taxonomy first.
+        let pcat: std::collections::HashMap<String, Uuid> = product_categories::Entity::find()
+            .all(&self.db)
+            .await
+            .map_err(|e| AppError::internal(e.to_string()))?
+            .into_iter()
+            .map(|c| (c.slug, c.id))
+            .collect();
+        let cat = |slug: &str| pcat.get(slug).copied();
+
+        // 1. Products (VN prices in đồng).
+        insert_or_ignore::<products::Entity, _, _>(&self.db, [
+            products::ActiveModel {
+                id: Set(P_SOFA),
+                slug: Set("sofa-vang-boc-ni-scandinavian".into()),
+                name: Set("Sofa văng bọc nỉ Scandinavian".into()),
+                product_type: Set(sea_orm_active_enums::ProductType::Furniture),
+                status: Set(sea_orm_active_enums::ProductStatus::Published),
+                brand_id: Set(Some(BRAND_NHA_XINH)),
+                category_id: Set(cat("sofa")),
+                style: Set(Some("Scandinavian".into())),
+                price_min: Set(Some(6_500_000)),
+                price_max: Set(Some(8_900_000)),
+                origin: Set(Some("Việt Nam".into())),
+                description_md: Set(Some("Sofa văng khung gỗ sồi, đệm bọc nỉ, dài 1m8.".into())),
+                created_by_id: Set(Some(admin_id)),
+                ..Default::default()
+            },
+            products::ActiveModel {
+                id: Set(P_TABLE),
+                slug: Set("ban-an-go-oc-cho-6-ghe".into()),
+                name: Set("Bàn ăn gỗ óc chó 6 ghế".into()),
+                product_type: Set(sea_orm_active_enums::ProductType::Furniture),
+                status: Set(sea_orm_active_enums::ProductStatus::Published),
+                brand_id: Set(Some(BRAND_HOA_PHAT)),
+                category_id: Set(cat("ban")),
+                style: Set(Some("Hiện đại".into())),
+                price_min: Set(Some(18_000_000)),
+                price_max: Set(Some(24_000_000)),
+                origin: Set(Some("Việt Nam".into())),
+                created_by_id: Set(Some(admin_id)),
+                ..Default::default()
+            },
+            // Deliberately unfiled: the taxonomy describes furniture, and a
+            // sheet of MDF is a material, not a piece of it. It also gives the
+            // admin's Unfiled count and the auto-assign preview a real row to
+            // act on instead of an empty screen.
+            products::ActiveModel {
+                id: Set(P_MDF),
+                slug: Set("van-mdf-phu-melamine".into()),
+                name: Set("Ván MDF phủ Melamine".into()),
+                product_type: Set(sea_orm_active_enums::ProductType::Material),
+                status: Set(sea_orm_active_enums::ProductStatus::Published),
+                price_min: Set(Some(220_000)),
+                price_max: Set(Some(450_000)),
+                description_md: Set(Some("Đánh giá vật liệu ván MDF phủ Melamine.".into())),
+                created_by_id: Set(Some(admin_id)),
+                ..Default::default()
+            },
+        ])
+        .await?;
+
+        // 2. Link products to the materials `seed_materials` wrote above.
+        let mat_ids: std::collections::HashMap<String, Uuid> = materials::Entity::find()
+            .all(&self.db)
+            .await
+            .map_err(|e| AppError::internal(e.to_string()))?
+            .into_iter()
+            .map(|m| (m.slug, m.id))
+            .collect();
+
+        let mut links: Vec<product_materials::ActiveModel> = Vec::new();
+        for (product_id, slug) in [
+            (P_SOFA, "go-soi"),
+            (P_SOFA, "vai-ni"),
+            (P_TABLE, "go-oc-cho"),
+            (P_MDF, "mdf-melamine"),
+        ] {
+            if let Some(&material_id) = mat_ids.get(slug) {
+                links.push(product_materials::ActiveModel {
+                    product_id: Set(product_id),
+                    material_id: Set(material_id),
+                });
+            }
+        }
+        if !links.is_empty() {
+            insert_or_ignore::<product_materials::Entity, _, _>(&self.db, links).await?;
+        }
+
+        // 3. One review thread linked to the sofa, with its opening post.
+        insert_or_ignore::<threads::Entity, _, _>(&self.db, [threads::ActiveModel {
+            id: Set(TH_SOFA_REVIEW),
+            category_id: Set(CAT_GENERAL),
+            author_id: Set(ALICE_ID),
+            title: Set("Đánh giá Sofa văng bọc nỉ sau 6 tháng sử dụng".into()),
+            slug: Set("danh-gia-sofa-vang-boc-ni".into()),
+            status: Set(ThreadStatus::Open),
+            view_count: Set(42),
+            last_post_at: Set(Some(now)),
+            product_id: Set(Some(P_SOFA)),
+            custom_fields: Set(serde_json::Value::Object(Default::default())),
+            ..Default::default()
+        }])
+        .await?;
+
+        insert_or_ignore::<posts::Entity, _, _>(&self.db, [posts::ActiveModel {
+            id: Set(POST_SOFA_REVIEW),
+            thread_id: Set(TH_SOFA_REVIEW),
+            author_id: Set(ALICE_ID),
+            parent_id: Set(None),
+            content_md: Set("Khung gỗ sồi chắc chắn, vải nỉ ít bám bụi và dễ vệ sinh. Rất đáng tiền.".into()),
+            content_html: Set("<p>Khung gỗ sồi chắc chắn, vải nỉ ít bám bụi và dễ vệ sinh. Rất đáng tiền.</p>".into()),
+            created_at: Set(now),
+            ..Default::default()
+        }])
+        .await?;
+
+        // 4. Structured rating + its precomputed aggregate (numeric, exact).
+        insert_or_ignore::<review_ratings::Entity, _, _>(&self.db, [review_ratings::ActiveModel {
+            thread_id: Set(TH_SOFA_REVIEW),
+            overall: Set(5),
+            durability: Set(Some(5)),
+            materials: Set(Some(5)),
+            comfort: Set(Some(4)),
+            aesthetics: Set(Some(5)),
+            value_for_money: Set(Some(4)),
+            verified_purchase: Set(true),
+            ..Default::default()
+        }])
+        .await?;
+
+        insert_or_ignore::<product_rating_stats::Entity, _, _>(
+            &self.db,
+            [product_rating_stats::ActiveModel {
+                product_id: Set(P_SOFA),
+                review_count: Set(1),
+                avg_overall: Set(Some(Decimal::from(5))),
+                avg_durability: Set(Some(Decimal::from(5))),
+                avg_materials: Set(Some(Decimal::from(5))),
+                avg_comfort: Set(Some(Decimal::from(4))),
+                avg_aesthetics: Set(Some(Decimal::from(5))),
+                avg_value_for_money: Set(Some(Decimal::from(4))),
+                updated_at: Set(now),
+            }],
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    // ── Moderation demo ───────────────────────────────────────────────────────
+    // Without these, /mod/reports, /mod/queue and the dashboard's pending-reports
+    // tile all render empty on a freshly seeded install — the surfaces a Power
+    // User most wants to look at are the ones with nothing to show.
+
+    async fn seed_moderation_demo(&self, admin_id: Uuid) -> Result<(), AppError> {
+        use crate::entities::{reports, sea_orm_active_enums::ReportStatus};
+
+        let now = Utc::now().fixed_offset();
+
+        insert_or_ignore::<reports::Entity, _, _>(&self.db, [
+            reports::ActiveModel {
+                id: Set(REPORT_SPAM),
+                reporter_id: Set(ALICE_ID),
+                post_id: Set(Some(POST_RUST_GO_1)),
+                thread_id: Set(None),
+                reason: Set("Off-topic promotion in the middle of a technical thread.".into()),
+                status: Set(ReportStatus::Pending),
+                created_at: Set(now - Duration::hours(4)),
+                ..Default::default()
+            },
+            reports::ActiveModel {
+                id: Set(REPORT_RUDE),
+                reporter_id: Set(BOB_ID),
+                post_id: Set(Some(POST_FAV_LANG_3)),
+                thread_id: Set(None),
+                reason: Set("Dismissive tone towards other members.".into()),
+                status: Set(ReportStatus::Pending),
+                created_at: Set(now - Duration::hours(2)),
+                ..Default::default()
+            },
+            // Thread-level report: the queue must show both shapes, since the
+            // resolve action differs between them.
+            reports::ActiveModel {
+                id: Set(REPORT_THREAD),
+                reporter_id: Set(MOD_ID),
+                post_id: Set(None),
+                thread_id: Set(Some(TH_DARK_MODE)),
+                reason: Set("Duplicate of an existing feature request.".into()),
+                status: Set(ReportStatus::Resolved),
+                moderator_notes: Set(Some("Merged into the roadmap discussion.".into())),
+                resolved_by_id: Set(Some(admin_id)),
+                resolved_at: Set(Some(now - Duration::hours(20))),
+                created_at: Set(now - Duration::days(1)),
+                ..Default::default()
+            },
+            reports::ActiveModel {
+                id: Set(REPORT_DISMISSED),
+                reporter_id: Set(ALICE_ID),
+                post_id: Set(Some(POST_WELCOME_3)),
+                thread_id: Set(None),
+                reason: Set("Suspected bot account.".into()),
+                status: Set(ReportStatus::Dismissed),
+                moderator_notes: Set(Some("Genuine member; no action taken.".into())),
+                resolved_by_id: Set(Some(MOD_ID)),
+                resolved_at: Set(Some(now - Duration::days(1))),
+                created_at: Set(now - Duration::days(2)),
+                ..Default::default()
+            },
+        ])
+        .await
+    }
+
+    // ── Social demo ───────────────────────────────────────────────────────────
+
+    async fn seed_social_demo(&self, admin_id: Uuid) -> Result<(), AppError> {
+        use crate::entities::{bookmarks, user_follows};
+
+        let now = Utc::now().fixed_offset();
+
+        insert_or_ignore::<bookmarks::Entity, _, _>(&self.db, [
+            bookmarks::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                user_id: Set(ALICE_ID),
+                thread_id: Set(TH_WELCOME),
+                created_at: Set(now - Duration::days(2)),
+            },
+            bookmarks::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                user_id: Set(ALICE_ID),
+                thread_id: Set(TH_RUST_VS_GO),
+                created_at: Set(now - Duration::days(1)),
+            },
+            bookmarks::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                user_id: Set(BOB_ID),
+                thread_id: Set(TH_SOFA_REVIEW),
+                created_at: Set(now - Duration::hours(6)),
+            },
+            bookmarks::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                user_id: Set(MOD_ID),
+                thread_id: Set(TH_FAV_LANG),
+                created_at: Set(now - Duration::hours(9)),
+            },
+        ])
+        .await?;
+
+        insert_or_ignore::<user_follows::Entity, _, _>(&self.db, [
+            user_follows::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                follower_id: Set(BOB_ID),
+                followed_id: Set(ALICE_ID),
+                created_at: Set(now - Duration::days(3)),
+            },
+            user_follows::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                follower_id: Set(ALICE_ID),
+                followed_id: Set(MOD_ID),
+                created_at: Set(now - Duration::days(2)),
+            },
+            user_follows::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                follower_id: Set(MOD_ID),
+                followed_id: Set(admin_id),
+                created_at: Set(now - Duration::days(2)),
+            },
+            user_follows::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                follower_id: Set(ALICE_ID),
+                followed_id: Set(admin_id),
+                created_at: Set(now - Duration::days(1)),
+            },
+        ])
+        .await
+    }
+
+    /// Set every user's `post_count` to the number of posts they actually have.
+    ///
+    /// The counter is maintained incrementally by the post use case at runtime;
+    /// seeding writes rows underneath it, so the two only agree if the total is
+    /// recomputed once at the end. Deleted posts are excluded, matching what the
+    /// profile page lists.
+    async fn sync_user_post_counts(&self) -> Result<(), AppError> {
+        use sea_orm::{ConnectionTrait, Statement};
+
+        self.db
+            .execute_raw(Statement::from_string(
+                self.db.get_database_backend(),
+                "UPDATE users u SET post_count = coalesce(c.n, 0) \
+                 FROM ( \
+                     SELECT u2.id, count(p.id) AS n \
+                     FROM users u2 \
+                     LEFT JOIN posts p ON p.author_id = u2.id AND p.is_deleted = false \
+                     GROUP BY u2.id \
+                 ) c \
+                 WHERE u.id = c.id AND u.post_count IS DISTINCT FROM coalesce(c.n, 0)"
+                    .to_owned(),
+            ))
+            .await
+            .map_err(|e| AppError::internal(e.to_string()))?;
+        Ok(())
     }
 }

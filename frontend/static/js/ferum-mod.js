@@ -12,11 +12,11 @@
         if (el) el.remove();
       } else {
         var b = await res.json().catch(function () { return {}; });
-        Ferum.showToast('queue-toast', (b.error && b.error.message) || 'Failed to approve.', true);
+        Ferum.showToast('queue-toast', Ferum.errorMessage(b) || 'Failed to approve.', true);
         if (triggerBtn) triggerBtn.disabled = false;
       }
     } catch (_) {
-      Ferum.showToast('queue-toast', 'Network error.', true);
+      Ferum.showToast('queue-toast', Ferum.t('js-network-error'), true);
       if (triggerBtn) triggerBtn.disabled = false;
     }
   }
@@ -33,11 +33,11 @@
         if (el) el.remove();
       } else {
         var b = await res.json().catch(function () { return {}; });
-        Ferum.showToast('queue-toast', (b.error && b.error.message) || 'Failed to reject.', true);
+        Ferum.showToast('queue-toast', Ferum.errorMessage(b) || 'Failed to reject.', true);
         if (triggerBtn) triggerBtn.disabled = false;
       }
     } catch (_) {
-      Ferum.showToast('queue-toast', 'Network error.', true);
+      Ferum.showToast('queue-toast', Ferum.t('js-network-error'), true);
       if (triggerBtn) triggerBtn.disabled = false;
     }
   }
@@ -52,30 +52,33 @@
         setTimeout(function () { location.reload(); }, 1000);
       } else {
         var b = await res.json().catch(function () { return {}; });
-        Ferum.showToast('report-toast', (b.error && b.error.message) || 'Action failed.', true);
+        Ferum.showToast('report-toast', Ferum.errorMessage(b) || 'Action failed.', true);
         if (triggerBtn) triggerBtn.disabled = false;
       }
     } catch (_) {
-      Ferum.showToast('report-toast', 'Network error.', true);
+      Ferum.showToast('report-toast', Ferum.t('js-network-error'), true);
       if (triggerBtn) triggerBtn.disabled = false;
     }
   }
 
   // ── Threads ───────────────────────────────────────────────────────
-  async function modThread(action, threadId, currentState, triggerBtn) {
+  // `currentState` arrives as the raw data-current-state string and is parsed
+  // per action: "true"/"false" for pin, the thread status for lock. Coercing it
+  // to a boolean at the call site cannot work — the string "false" is truthy.
+  async function modThread(action, threadSlug, currentState, triggerBtn) {
     if (triggerBtn) triggerBtn.disabled = true;
     try {
       var res = action === 'pin'
-        ? await FerumApi.threads.pin(threadId, !currentState)
-        : await FerumApi.threads.lock(threadId, currentState !== 'locked');
+        ? await FerumApi.threads.pin(threadSlug, currentState !== 'true')
+        : await FerumApi.threads.lock(threadSlug, currentState !== 'locked');
       if (res.ok) location.reload();
       else {
         var b = await res.json().catch(function () { return {}; });
-        Ferum.toast((b.error && b.error.message) || 'Action failed.', true);
+        Ferum.toast(Ferum.errorMessage(b) || 'Action failed.', true);
         if (triggerBtn) triggerBtn.disabled = false;
       }
     } catch (_) {
-      Ferum.toast('Network error.', true);
+      Ferum.toast(Ferum.t('js-network-error'), true);
       if (triggerBtn) triggerBtn.disabled = false;
     }
   }
@@ -93,9 +96,9 @@
         if (reasonEl) reasonEl.value = '';
       } else {
         var b = await res.json().catch(function () { return {}; });
-        Ferum.showFeedback('warn-feedback-' + userId, 'danger', (b.error && b.error.message) || 'Failed to warn user.');
+        Ferum.showFeedback('warn-feedback-' + userId, 'danger', Ferum.errorMessage(b) || 'Failed to warn user.');
       }
-    } catch (_) { Ferum.showFeedback('warn-feedback-' + userId, 'danger', 'Network error.'); }
+    } catch (_) { Ferum.showFeedback('warn-feedback-' + userId, 'danger', Ferum.t('js-network-error')); }
     if (triggerBtn) triggerBtn.disabled = false;
   }
 
@@ -108,16 +111,16 @@
     if (!until)  { Ferum.showFeedback('ban-feedback-' + userId, 'warning', 'Please set a ban expiry date.'); return; }
     if (triggerBtn) triggerBtn.disabled = true;
     try {
-      var res = await FerumApi.mod.banUser(userId, reason, new Date(until).toISOString());
+      var res = await FerumApi.mod.banUser(userId, reason, Ferum.localInputToIso(until));
       if (res.ok) {
         Ferum.showFeedback('ban-feedback-' + userId, 'success', username + ' has been banned.');
         if (reasonEl) reasonEl.value = '';
         if (untilEl)  untilEl.value  = '';
       } else {
         var b = await res.json().catch(function () { return {}; });
-        Ferum.showFeedback('ban-feedback-' + userId, 'danger', (b.error && b.error.message) || 'Failed to ban user.');
+        Ferum.showFeedback('ban-feedback-' + userId, 'danger', Ferum.errorMessage(b) || 'Failed to ban user.');
       }
-    } catch (_) { Ferum.showFeedback('ban-feedback-' + userId, 'danger', 'Network error.'); }
+    } catch (_) { Ferum.showFeedback('ban-feedback-' + userId, 'danger', Ferum.t('js-network-error')); }
     if (triggerBtn) triggerBtn.disabled = false;
   }
 
@@ -133,9 +136,22 @@
       case 'approve':        approvePost(btn.dataset.postId, btn); break;
       case 'reject':         rejectPost(btn.dataset.postId, btn); break;
       case 'resolve-report': resolveReport(btn.dataset.reportId, btn.dataset.status, btn); break;
-      case 'mod-thread':     modThread(btn.dataset.action, btn.dataset.threadId, btn.dataset.currentState === 'true' || btn.dataset.currentState, btn); break;
+      case 'mod-thread':     modThread(btn.dataset.action, btn.dataset.threadSlug, btn.dataset.currentState, btn); break;
       case 'warn-user':      warnUser(btn.dataset.userId, btn.dataset.username, btn); break;
       case 'ban-user':       banUser(btn.dataset.userId, btn.dataset.username, btn); break;
     }
+  });
+
+  // Selects that re-submit their own form on change — currently the approval
+  // queue's category filter.
+  //
+  // This was `onchange="this.form.submit()"` in the template. The CSP sets
+  // `script-src 'self' 'unsafe-eval'` with no 'unsafe-inline', so the browser
+  // refused to run it and the filter silently did nothing; the form has no
+  // submit button, so changing the category was simply inert. Same behaviour
+  // the markup always asked for, from a place the CSP allows.
+  document.addEventListener('change', function (e) {
+    var el = e.target.closest('[data-submit-on-change]');
+    if (el && el.form) el.form.submit();
   });
 }());

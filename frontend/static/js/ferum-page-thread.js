@@ -5,7 +5,7 @@
   var pd = document.getElementById('ferum-page-data');
   if (!pd) return;
 
-  var THREAD_ID  = pd.dataset.threadId  || '';
+  var THREAD_SLUG = pd.dataset.threadSlug || '';
   var PAGE_OFFSET = parseInt(pd.dataset.pageOffset || '0', 10);
   var CURRENT_USER = pd.dataset.currentUserId ? {
     id:           pd.dataset.currentUserId,
@@ -15,29 +15,14 @@
   } : undefined;
 
   // ── Generic confirmation modal ───────────────────────────────────
-  var _confirmResolve = null;
-
+  // Delegates to Ferum.showConfirm (ferum-utils.js) — single implementation
+  // site, the same way showToast below delegates to Ferum.toast. The local copy
+  // this replaces also required `#confirmModal` markup in the template, so a
+  // theme overriding thread.html without it broke every confirmation on the
+  // page; the shared one injects its own.
   function showConfirm(title, body, okLabel, okVariant) {
-    okLabel   = okLabel   || 'Confirm';
-    okVariant = okVariant || 'danger';
-    return new Promise(function (resolve) {
-      document.getElementById('confirmModalTitle').textContent = title;
-      document.getElementById('confirmModalBody').textContent  = body;
-      var okBtn = document.getElementById('confirmModalOk');
-      okBtn.textContent = okLabel;
-      okBtn.className   = 'btn btn-' + okVariant + ' btn-sm';
-      _confirmResolve   = resolve;
-      bootstrap.Modal.getOrCreateInstance(document.getElementById('confirmModal')).show();
-    });
+    return Ferum.showConfirm(title, body, okLabel, okVariant);
   }
-
-  document.getElementById('confirmModalOk').addEventListener('click', function () {
-    bootstrap.Modal.getInstance(document.getElementById('confirmModal'))?.hide();
-    if (_confirmResolve) { _confirmResolve(true); _confirmResolve = null; }
-  });
-  document.getElementById('confirmModal').addEventListener('hidden.bs.modal', function () {
-    if (_confirmResolve) { _confirmResolve(false); _confirmResolve = null; }
-  });
 
   // ── Toast notifications ──────────────────────────────────────────
   // Delegates to Ferum.toast (ferum-utils.js) — single implementation site.
@@ -45,38 +30,36 @@
     Ferum.toast(message, type !== 'success');
   }
 
-  // ── HTML escape helper ───────────────────────────────────────────
-  function escHtml(s) {
-    return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-  }
-
   // ── Build a reply card in JS ─────────────────────────────────────
   function buildReplyCard(post, postNum) {
     var u = CURRENT_USER || {};
     var avatarHtml = u.avatar_url
-      ? '<img src="' + escHtml(u.avatar_url) + '" class="fr-avatar fr-avatar--38" alt="' + escHtml(u.display_name) + '" loading="lazy">'
-      : '<div class="fr-avatar--placeholder fr-avatar--38" aria-label="' + escHtml(u.display_name) + '">' + (u.display_name || '?')[0].toUpperCase() + '</div>';
-    var dateStr = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-    return '<div class="card mb-3" id="post-' + escHtml(post.id) + '">' +
+      ? '<img src="' + Ferum.escapeHtml(u.avatar_url) + '" class="fr-avatar fr-avatar--38" alt="' + Ferum.escapeHtml(u.display_name) + '" loading="lazy">'
+      : '<div class="fr-avatar--placeholder fr-avatar--38" aria-label="' + Ferum.escapeHtml(u.display_name) + '">' + (u.display_name || '?')[0].toUpperCase() + '</div>';
+    // Through Ferum.formatDate so this card matches the server-rendered ones
+    // around it. It used to name 'en-US' inline, which put an English date on a
+    // Vietnamese page next to dates in Vietnamese.
+    var dateStr = Ferum.formatDate(new Date());
+    return '<div class="card mb-3" id="post-' + Ferum.escapeHtml(post.id) + '">' +
       '<div class="card-body">' +
         '<div class="d-flex justify-content-between align-items-start mb-3">' +
           '<div class="d-flex align-items-center gap-2">' +
             avatarHtml +
             '<div>' +
               '<div class="d-flex align-items-center gap-1">' +
-                '<a href="/u/' + escHtml(u.username) + '" class="fw-semibold text-body text-decoration-none">' + escHtml(u.display_name) + '</a>' +
+                '<a href="/u/' + Ferum.escapeHtml(u.username) + '" class="fw-semibold text-body text-decoration-none">' + Ferum.escapeHtml(u.display_name) + '</a>' +
               '</div>' +
               '<div class="d-flex align-items-center gap-2 mt-1">' +
                 '<time class="small text-muted">' + dateStr + '</time>' +
               '</div>' +
             '</div>' +
           '</div>' +
-          '<a href="#post-' + escHtml(post.id) + '" class="small text-muted text-decoration-none fr-post-num">#' + postNum + '</a>' +
+          '<a href="#post-' + Ferum.escapeHtml(post.id) + '" class="small text-muted text-decoration-none fr-post-num">#' + postNum + '</a>' +
         '</div>' +
-        '<div id="post-content-' + escHtml(post.id) + '" class="post-content">' + (post.content_html || '') + '</div>' +
-        '<div id="post-edit-' + escHtml(post.id) + '" class="d-none mt-2"></div>' +
+        '<div id="post-content-' + Ferum.escapeHtml(post.id) + '" class="post-content">' + (post.content_html || '') + '</div>' +
+        '<div id="post-edit-' + Ferum.escapeHtml(post.id) + '" class="d-none mt-2"></div>' +
         '<div class="mt-3 pt-2 border-top">' +
-          '<ferum-reaction-bar post-id="' + escHtml(post.id) + '" reactions=\'[]\' user-id="' + escHtml(u.id || '') + '"></ferum-reaction-bar>' +
+          '<ferum-reaction-bar post-id="' + Ferum.escapeHtml(post.id) + '" reactions=\'[]\' user-id="' + Ferum.escapeHtml(u.id || '') + '"></ferum-reaction-bar>' +
         '</div>' +
       '</div>' +
     '</div>';
@@ -102,7 +85,7 @@
 
   // ── Post actions ─────────────────────────────────────────────────
   async function deletePost(postId) {
-    var ok = await showConfirm('Delete Post', 'Delete this post? This cannot be undone.', 'Delete');
+    var ok = await showConfirm(Ferum.t('js-delete-post-title'), Ferum.t('js-delete-post-body'), Ferum.t('js-delete'));
     if (!ok) return;
     var res = await FerumApi.posts.delete(postId);
     if (res.ok) {
@@ -110,7 +93,7 @@
       if (el) el.innerHTML = '<div class="card-body text-muted small py-2"><i class="fa-solid fa-trash me-1"></i>Post deleted.</div>';
     } else {
       var body = await res.json().catch(function () { return {}; });
-      showToast((body.error && body.error.message) || 'Failed to delete post.');
+      showToast(Ferum.errorMessage(body) || Ferum.t('js-failed-delete-post'));
     }
   }
 
@@ -137,6 +120,12 @@
     _editInFlight[postId] = true;
     if (saveBtn) saveBtn.disabled = true;
 
+    // Released in `finally`, not per-branch. Cleared only on the two failure
+    // paths before, so a *successful* save left the flag set and the button
+    // disabled for the rest of the page's life: reopening the editor and
+    // saving again hit the guard on the first line and returned silently, with
+    // no request, no error and no visible reason. One post, one edit per page
+    // load.
     try {
       var res = await FerumApi.posts.update(postId, content);
       if (res.ok) {
@@ -157,12 +146,11 @@
         }
       } else {
         var body = await res.json().catch(function () { return {}; });
-        showToast((body.error && body.error.message) || 'Failed to save changes.');
-        if (saveBtn) saveBtn.disabled = false;
-        delete _editInFlight[postId];
+        showToast(Ferum.errorMessage(body) || Ferum.t('js-failed-save-changes'));
       }
     } catch (_) {
-      showToast('Network error. Please try again.');
+      showToast(Ferum.t('js-network-error'));
+    } finally {
       if (saveBtn) saveBtn.disabled = false;
       delete _editInFlight[postId];
     }
@@ -174,7 +162,7 @@
     var fb     = document.getElementById('report-feedback');
     if (!reason) {
       fb.className = 'alert alert-warning';
-      fb.textContent = 'Please provide a reason.';
+      fb.textContent = Ferum.t('js-provide-a-reason');
       fb.classList.remove('d-none');
       return;
     }
@@ -186,7 +174,7 @@
       var res = await FerumApi.posts.report(postId, reason);
       if (res.ok) {
         fb.className   = 'alert alert-success';
-        fb.textContent = 'Report submitted. Thank you.';
+        fb.textContent = Ferum.t('js-report-submitted');
         fb.classList.remove('d-none');
         setTimeout(function () {
           bootstrap.Modal.getInstance(document.getElementById('reportModal'))?.hide();
@@ -194,14 +182,14 @@
       } else {
         var body = await res.json().catch(function () { return {}; });
         fb.className   = 'alert alert-danger';
-        fb.textContent = (body.error && body.error.message) || 'Failed to submit report.';
+        fb.textContent = Ferum.errorMessage(body) || Ferum.t('js-failed-submit-report');
         fb.classList.remove('d-none');
         btn.disabled   = false;
         if (spinner) spinner.classList.add('d-none');
       }
     } catch (_) {
       fb.className   = 'alert alert-danger';
-      fb.textContent = 'Network error. Please try again.';
+      fb.textContent = Ferum.t('js-network-error');
       fb.classList.remove('d-none');
       btn.disabled   = false;
       if (spinner) spinner.classList.add('d-none');
@@ -220,7 +208,7 @@
 
     if (!content) {
       feedback.className = 'alert alert-warning mt-2';
-      feedback.textContent = 'Please write something before posting.';
+      feedback.textContent = Ferum.t('js-write-something-first');
       feedback.classList.remove('d-none');
       return;
     }
@@ -231,14 +219,14 @@
     feedback.classList.add('d-none');
 
     try {
-      var res = await FerumApi.posts.create(THREAD_ID, content);
+      var res = await FerumApi.posts.create(THREAD_SLUG, content);
       if (res.ok) {
         var body = await res.json().catch(function () { return {}; });
         var post = body.data;
         if (post && post.id) {
           if (post.status === 'pending') {
             feedback.className   = 'alert alert-info mt-2';
-            feedback.textContent = 'Your reply has been submitted and is awaiting moderator approval.';
+            feedback.textContent = Ferum.t('js-reply-pending-approval');
             feedback.classList.remove('d-none');
             if (composer && composer.reset) composer.reset();
           } else {
@@ -261,14 +249,14 @@
       } else {
         var body = await res.json().catch(function () { return {}; });
         feedback.className   = 'alert alert-danger mt-2';
-        feedback.textContent = (body.error && body.error.message) || 'Failed to post reply.';
+        feedback.textContent = Ferum.errorMessage(body) || Ferum.t('js-failed-post-reply');
         feedback.classList.remove('d-none');
         btn.disabled = false;
         spinner.classList.add('d-none');
       }
     } catch (_) {
       feedback.className   = 'alert alert-danger mt-2';
-      feedback.textContent = 'Network error. Please try again.';
+      feedback.textContent = Ferum.t('js-network-error');
       feedback.classList.remove('d-none');
       btn.disabled = false;
       spinner.classList.add('d-none');
@@ -278,24 +266,24 @@
   }
 
   // ── Thread actions ───────────────────────────────────────────────
-  async function markBestAnswer(threadId, postId) {
-    var ok = await showConfirm('Mark Best Answer', 'Mark this post as the best answer?', 'Mark as best', 'success');
+  async function markBestAnswer(threadSlug, postId) {
+    var ok = await showConfirm(Ferum.t('js-mark-best-answer-title'), Ferum.t('js-mark-best-answer-body'), Ferum.t('js-mark-as-best'), 'success');
     if (!ok) return;
-    var res = await FerumApi.threads.solve(threadId, postId);
+    var res = await FerumApi.threads.solve(threadSlug, postId);
     if (res.ok) {
       window.location.reload();
     } else {
       var body = await res.json().catch(function () { return {}; });
-      showToast((body.error && body.error.message) || 'Failed to mark best answer.');
+      showToast(Ferum.errorMessage(body) || Ferum.t('js-failed-mark-best-answer'));
     }
   }
 
-  async function moveThread(threadId) {
+  async function moveThread(threadSlug) {
     var categoryId = document.getElementById('move-category-id').value;
     var fb         = document.getElementById('move-feedback');
     if (!categoryId) {
       fb.className   = 'alert alert-warning mt-2';
-      fb.textContent = 'Please select a target category.';
+      fb.textContent = Ferum.t('js-select-target-category');
       fb.classList.remove('d-none');
       return;
     }
@@ -304,20 +292,20 @@
     btn.disabled = true;
     if (spinner) spinner.classList.remove('d-none');
     try {
-      var res = await FerumApi.threads.move(threadId, categoryId);
+      var res = await FerumApi.threads.move(threadSlug, categoryId);
       if (res.ok) {
         window.location.reload();
       } else {
         var body = await res.json().catch(function () { return {}; });
         fb.className   = 'alert alert-danger mt-2';
-        fb.textContent = (body.error && body.error.message) || 'Failed to move thread.';
+        fb.textContent = Ferum.errorMessage(body) || Ferum.t('js-failed-move-thread');
         fb.classList.remove('d-none');
         btn.disabled   = false;
         if (spinner) spinner.classList.add('d-none');
       }
     } catch (_) {
       fb.className   = 'alert alert-danger mt-2';
-      fb.textContent = 'Network error. Please try again.';
+      fb.textContent = Ferum.t('js-network-error');
       fb.classList.remove('d-none');
       btn.disabled   = false;
       if (spinner) spinner.classList.add('d-none');
@@ -325,27 +313,27 @@
   }
 
   async function deleteThread(threadSlug, categorySlug) {
-    var ok = await showConfirm('Delete Thread', 'Delete this entire thread? This cannot be undone.', 'Delete thread');
+    var ok = await showConfirm(Ferum.t('js-delete-thread-title'), Ferum.t('js-delete-thread-body'), Ferum.t('js-delete-thread-ok'));
     if (!ok) return;
     var res = await FerumApi.threads.delete(threadSlug);
     if (res.ok) {
       window.location.href = categorySlug ? '/forum/' + categorySlug : '/forum';
     } else {
       var body = await res.json().catch(function () { return {}; });
-      showToast((body.error && body.error.message) || 'Failed to delete thread.');
+      showToast(Ferum.errorMessage(body) || Ferum.t('js-failed-delete-thread'));
     }
   }
 
-  async function modAction(action, threadId, currentState, triggerBtn) {
+  async function modAction(action, threadSlug, currentState, triggerBtn) {
     if (triggerBtn) triggerBtn.disabled = true;
     var res = action === 'pin'
-      ? await FerumApi.threads.pin(threadId, !currentState)
-      : await FerumApi.threads.lock(threadId, !currentState);
+      ? await FerumApi.threads.pin(threadSlug, !currentState)
+      : await FerumApi.threads.lock(threadSlug, !currentState);
     if (res.ok) {
       window.location.reload();
     } else {
       var body = await res.json().catch(function () { return {}; });
-      showToast((body.error && body.error.message) || 'Failed to ' + action + ' thread.');
+      showToast(Ferum.errorMessage(body) || Ferum.t('js-failed-thread-action'));
       if (triggerBtn) triggerBtn.disabled = false;
     }
   }
@@ -356,10 +344,10 @@
     if (!btn) return;
     switch (btn.dataset.action) {
       case 'delete-thread':  deleteThread(btn.dataset.threadSlug, btn.dataset.categorySlug); break;
-      case 'mod-thread':     modAction(btn.dataset.modAction, btn.dataset.threadId, btn.dataset.currentState === 'true', btn); break;
+      case 'mod-thread':     modAction(btn.dataset.modAction, btn.dataset.threadSlug, btn.dataset.currentState === 'true', btn); break;
       case 'edit-post':      openEditPost(btn.dataset.postId); break;
       case 'delete-post':    deletePost(btn.dataset.postId); break;
-      case 'best-answer':    markBestAnswer(btn.dataset.threadId, btn.dataset.postId); break;
+      case 'best-answer':    markBestAnswer(btn.dataset.threadSlug, btn.dataset.postId); break;
       case 'save-edit':      saveEdit(btn.dataset.postId); break;
       case 'cancel-edit':    cancelEdit(btn.dataset.postId); break;
       case 'submit-reply':   submitReply(); break;
@@ -368,7 +356,7 @@
         document.getElementById('reply-feedback')?.classList.add('d-none');
         break;
       case 'submit-report':  submitReport(); break;
-      case 'move-thread':    moveThread(btn.dataset.threadId); break;
+      case 'move-thread':    moveThread(btn.dataset.threadSlug); break;
     }
   });
 }());

@@ -32,6 +32,28 @@ pub struct Config {
     pub smtp_user: Option<String>,
     pub smtp_pass: Option<String>,
 
+    // ─── Resend (transactional email over HTTPS) ─────────────────────────────
+    /// Presence of this is the toggle, matching every other capability here, and
+    /// it **wins over the SMTP block** in `site_config` when both are set — see
+    /// the mail-provider selection in `startup.rs`.
+    ///
+    /// Env-only, never written to `site_config`: a key that can send mail as this
+    /// domain does not belong in a table the settings page reads and renders.
+    /// The consequence, accepted deliberately: rotating it needs a restart.
+    pub resend_api_key: Option<String>,
+
+    // ─── Secrets at rest ─────────────────────────────────────────────────────
+    /// 64 hex characters. Encrypts the SMTP password and webhook HMAC keys;
+    /// absent means plaintext, so enabling it needs no migration.
+    ///
+    /// **Losing it is unrecoverable for those two values** — nothing else is
+    /// encrypted. Runbooks in `docs/deployment.md`.
+    pub secret_encryption_key: Option<String>,
+    /// The key being rotated *out*. Values are opened with the current key first,
+    /// then this one, and anything that needed it is re-sealed by the startup
+    /// sweep. Unset it once the sweep reports everything re-sealed.
+    pub secret_encryption_key_previous: Option<String>,
+
     pub redis_url: Option<String>,
     pub s3_endpoint: Option<String>,
     pub s3_bucket: Option<String>,
@@ -40,12 +62,67 @@ pub struct Config {
     /// AWS region for real S3; ignored by MinIO/R2 but still required by the SDK.
     #[serde(default = "default_s3_region")]
     pub s3_region: String,
+
+    // ─── Google Cloud Storage (requires `--features gcs`) ────────────────────
+    /// Presence of this is the toggle, matching every other capability here.
+    /// Wins over `S3_ENDPOINT` when both are set — see `startup.rs`.
+    pub gcs_bucket: Option<String>,
+    /// Optional object-name prefix, for a bucket shared with other workloads.
+    /// Applied on write and stripped on read; objects outside it are treated as
+    /// not ours, so their reference counts are never touched.
+    ///
+    /// **Sharing a bucket is a security decision, not just a naming one.** The
+    /// anonymous-read binding this app needs is *bucket-wide*, so a plain
+    /// `allUsers` grant publishes every other workload's objects too. To share a
+    /// bucket safely, grant the role on a **managed folder** matching this
+    /// prefix instead (requires uniform bucket-level access) — that is the only
+    /// documented way to make a subset of a bucket public.
+    pub gcs_prefix: Option<String>,
+    /// A service-account JSON key inlined into the environment. Convenient for
+    /// platforms that only inject env vars, but it puts a long-lived private key
+    /// into the process environment, where it is visible to anything that can
+    /// read `/proc/self/environ` or a crash dump. Prefer Workload Identity (set
+    /// none of these three and let the metadata server answer) or a mounted file.
+    pub gcs_credentials_json: Option<String>,
+    /// Path to a service-account JSON key file.
+    pub gcs_credentials_file: Option<String>,
+    /// The standard Google ADC variable, read so the app behaves like every
+    /// other Google tool on the host. Used when `GCS_CREDENTIALS_FILE` is unset.
+    pub google_application_credentials: Option<String>,
+
+    // ─── Cloudflare R2 (requires `--features r2`) ────────────────────────────
+    /// Presence of this is the toggle, and it wins over `GCS_BUCKET` and
+    /// `S3_ENDPOINT` — see the precedence comment in `startup.rs`.
+    pub r2_account_id: Option<String>,
+    /// Overrides the derived `https://{account}.r2.cloudflarestorage.com`, for
+    /// the jurisdiction-restricted endpoints. Rarely needed.
+    pub r2_endpoint: Option<String>,
+    pub r2_bucket: Option<String>,
+    /// Cloudflare calls these the Access Key ID and Secret Access Key of an R2
+    /// API token. Named for symmetry with the `S3_*` pair above.
+    pub r2_access_key: Option<String>,
+    pub r2_secret_key: Option<String>,
+    /// **Mandatory whenever `R2_ACCOUNT_ID` is set**, and the reason
+    /// `R2StorageService::new` is fallible.
+    ///
+    /// R2's S3 API endpoint serves signed requests only, so — alone among the
+    /// backends here — no public origin can be derived from the bucket. It must
+    /// be the bucket's r2.dev development URL or a custom domain bound to it.
+    /// `CDN_BASE_URL` deliberately does *not* stand in: this value is written
+    /// into content that is never rewritten, so it is worth naming explicitly.
+    pub r2_public_base_url: Option<String>,
+
     pub cdn_base_url: Option<String>,
     pub meilisearch_url: Option<String>,
     pub meilisearch_key: Option<String>,
     /// Meilisearch index name — override when multiple environments share one instance.
     #[serde(default = "default_meilisearch_index")]
     pub meilisearch_index: String,
+    /// Meilisearch index holding products. Separate from the thread index: the
+    /// two have different fields, different filterable attributes and different
+    /// ranking rules, and search results present them as distinct sections.
+    #[serde(default = "default_meilisearch_product_index")]
+    pub meilisearch_product_index: String,
 
     #[serde(default = "default_true")]
     pub rate_limit_enabled: bool,
@@ -71,6 +148,12 @@ pub struct Config {
     pub admin_templates_dir: String,
     #[serde(default = "default_static_dir")]
     pub static_dir: String,
+
+    // Internationalization
+    /// Root holding one subdirectory per locale, each with `.ftl` catalogs.
+    /// Themes and plugins contribute their own catalogs from their own trees.
+    #[serde(default = "default_locales_dir")]
+    pub locales_dir: String,
 
     // Plugin system
     #[serde(default = "default_plugins_dir")]
@@ -132,6 +215,21 @@ impl std::fmt::Debug for Config {
             .field("smtp_port", &self.smtp_port)
             .field("smtp_user", &self.smtp_user)
             .field("smtp_pass", &self.smtp_pass.as_ref().map(|_| "[redacted]"))
+            .field(
+                "resend_api_key",
+                &self.resend_api_key.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "secret_encryption_key",
+                &self.secret_encryption_key.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "secret_encryption_key_previous",
+                &self
+                    .secret_encryption_key_previous
+                    .as_ref()
+                    .map(|_| "[redacted]"),
+            )
             .field("redis_url", &self.redis_url.as_ref().map(|_| "[redacted]"))
             .field("s3_endpoint", &self.s3_endpoint)
             .field("s3_bucket", &self.s3_bucket)
@@ -144,6 +242,36 @@ impl std::fmt::Debug for Config {
                 &self.s3_secret_key.as_ref().map(|_| "[redacted]"),
             )
             .field("s3_region", &self.s3_region)
+            .field("gcs_bucket", &self.gcs_bucket)
+            .field("gcs_prefix", &self.gcs_prefix)
+            // An inlined service-account key is the most sensitive value in this
+            // struct — it authenticates as the service account until revoked.
+            .field(
+                "gcs_credentials_json",
+                &self.gcs_credentials_json.as_ref().map(|_| "[redacted]"),
+            )
+            // Paths, not secrets; printing them is what makes "which credentials
+            // did it actually pick up?" answerable from a log.
+            .field("gcs_credentials_file", &self.gcs_credentials_file)
+            .field(
+                "google_application_credentials",
+                &self.google_application_credentials,
+            )
+            .field("r2_account_id", &self.r2_account_id)
+            .field("r2_endpoint", &self.r2_endpoint)
+            .field("r2_bucket", &self.r2_bucket)
+            .field(
+                "r2_access_key",
+                &self.r2_access_key.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "r2_secret_key",
+                &self.r2_secret_key.as_ref().map(|_| "[redacted]"),
+            )
+            // Not a secret, and printing it is what makes "why is every image
+            // broken?" answerable from a log — it is the one R2 value that
+            // cannot be inferred from anything else.
+            .field("r2_public_base_url", &self.r2_public_base_url)
             .field("cdn_base_url", &self.cdn_base_url)
             .field("meilisearch_url", &self.meilisearch_url)
             .field("meilisearch_index", &self.meilisearch_index)
@@ -184,8 +312,16 @@ fn default_s3_region() -> String {
 fn default_meilisearch_index() -> String {
     "threads".to_string()
 }
+fn default_meilisearch_product_index() -> String {
+    "products".to_string()
+}
+/// Sized per REQUEST, not per request-rate: handlers run COUNT and data fetch
+/// concurrently, so one search can hold 4-6 connections at once.
+///
+/// Past this range more connections cost Postgres memory without buying
+/// throughput — a deployment needing more wants PgBouncer in transaction mode.
 fn default_db_max_connections() -> u32 {
-    20
+    40
 }
 fn default_db_min_connections() -> u32 {
     2
@@ -222,6 +358,9 @@ fn default_admin_templates_dir() -> String {
 }
 fn default_static_dir() -> String {
     "./frontend/static".to_string()
+}
+fn default_locales_dir() -> String {
+    "./locales".to_string()
 }
 fn default_plugins_dir() -> String {
     "./plugins".to_string()

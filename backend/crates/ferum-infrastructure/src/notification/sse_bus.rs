@@ -15,6 +15,12 @@ pub struct SseBroadcaster {
     senders: Arc<DashMap<Uuid, Vec<UnboundedSender<String>>>>,
 }
 
+impl Default for SseBroadcaster {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SseBroadcaster {
     pub fn new() -> Self {
         let senders: Arc<DashMap<Uuid, Vec<UnboundedSender<String>>>> = Arc::new(DashMap::new());
@@ -67,8 +73,6 @@ impl SseBroadcaster {
     }
 }
 
-// ─── NotificationSubscriber implementation ────────────────────────────────────
-
 impl NotificationSubscriber for SseBroadcaster {
     fn subscribe(&self, user_id: Uuid) -> mpsc::UnboundedReceiver<String> {
         self.subscribe(user_id)
@@ -78,8 +82,6 @@ impl NotificationSubscriber for SseBroadcaster {
         self.active_connection_count()
     }
 }
-
-// ─── NotificationBus implementation ──────────────────────────────────────────
 
 pub struct SseNotificationBus {
     broadcaster: Arc<SseBroadcaster>,

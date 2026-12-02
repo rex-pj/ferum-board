@@ -3,15 +3,15 @@ use std::sync::Arc;
 use bytes::Bytes;
 use uuid::Uuid;
 
-use crate::constants::MAX_PLUGIN_MEDIA_BYTES;
+use crate::constants::{as_mb, MAX_PLUGIN_MEDIA_BYTES};
 use crate::permission::PermissionChecker;
-use crate::ports::{ForumJob, JobQueue, PluginLifecycle};
+use crate::ports::{ForumJob, JobQueue, PluginLifecycle, StorageService};
 use crate::shared::{AppError, OptionExt};
 use crate::storage_utils::{cas_key, validate_image_content_type};
 use crate::validators::validate_image_magic;
 use ferum_domain::models::plugin::{
-    NewPlugin, NewPluginHook, NewPluginLog, NewPluginUiSlot, Plugin, PluginLog, PluginLogQuery,
-    PluginStatus, PluginTier, PluginUiSlot,
+    ui_slot_element_tag, NewPlugin, NewPluginHook, NewPluginLog, NewPluginUiSlot, Plugin, PluginLog,
+    PluginLogQuery, PluginStatus, PluginTier, PluginUiSlot,
 };
 use ferum_domain::repositories::plugin_db_repository::PluginDbGateway;
 use ferum_domain::repositories::plugin_repository::PluginRepository;
@@ -25,8 +25,12 @@ pub struct PluginUseCase {
     pub plugin_runtime: Arc<dyn PluginLifecycle>,
     pub db_gateway: Arc<dyn PluginDbGateway>,
     pub stored_files: Arc<dyn StoredFileRepository>,
+    /// Blob bytes and the authority on file URL shape.
+    pub storage: Arc<dyn StorageService>,
     pub jobs: Arc<dyn JobQueue>,
     plugins_dir: std::path::PathBuf,
+    /// `None` stores the uploaded bytes untouched — see `UserUseCase::images`.
+    pub images: Option<Arc<crate::image_pipeline::ImagePipeline>>,
 }
 
 impl PluginUseCase {
@@ -37,6 +41,7 @@ impl PluginUseCase {
         plugin_runtime: Arc<dyn PluginLifecycle>,
         db_gateway: Arc<dyn PluginDbGateway>,
         stored_files: Arc<dyn StoredFileRepository>,
+        storage: Arc<dyn StorageService>,
         jobs: Arc<dyn JobQueue>,
         plugins_dir: std::path::PathBuf,
     ) -> Self {
@@ -46,9 +51,16 @@ impl PluginUseCase {
             plugin_runtime,
             db_gateway,
             stored_files,
+            storage,
             jobs,
             plugins_dir,
+            images: None,
         }
+    }
+
+    pub fn with_images(mut self, images: Arc<crate::image_pipeline::ImagePipeline>) -> Self {
+        self.images = Some(images);
+        self
     }
 
     // ─── List / Get ───────────────────────────────────────────────────────────
@@ -78,6 +90,7 @@ impl PluginUseCase {
     ///
     /// Returns the plugin with status = Inactive (DB default is `installing`,
     /// but this method immediately transitions to `inactive` before returning).
+    #[allow(clippy::too_many_arguments)]
     pub async fn register_extracted(
         &self,
         actor: &AuthUser,
@@ -133,6 +146,29 @@ impl PluginUseCase {
                 None,
                 None,
                 &format!("Provisioned plugin schema with {} statement(s).", schema_tables.len()),
+            )
+            .await;
+        }
+
+        // Seed config from the manifest's declared defaults. Without this a plugin
+        // installs with `config = {}` however carefully its manifest describes
+        // what it wants, and the operator's first experience is a plugin that
+        // activates cleanly and then does nothing at all — no error, no log line,
+        // nothing to search for. `default` in a JSON Schema means "use this when
+        // the value is absent", and every manifest in examples/ was already
+        // written as if that were honoured here.
+        //
+        // Skipped when it yields nothing, so a plugin declaring no defaults keeps
+        // an untouched `{}` rather than gaining a log line about writing one.
+        let defaults = config_defaults_from_schema(&plugin.manifest);
+        if defaults.as_object().is_some_and(|o| !o.is_empty()) {
+            self.plugins.update_config(plugin.id, defaults).await?;
+            self.append_log(
+                plugin.id,
+                "info",
+                None,
+                None,
+                "Seeded configuration from the manifest's declared defaults.",
             )
             .await;
         }
@@ -196,7 +232,7 @@ impl PluginUseCase {
     ///   - Sets status = Active
     ///   - Registers hooks from manifest into plugin_hooks table
     ///   - Registers UI slots from manifest into plugin_ui_slots table (Tier 3)
-    ///   - Registers webhooks from manifest [[webhooks]] sections (Tier 1)
+    ///   - Registers webhooks from manifest `[[webhooks]]` sections (Tier 1)
     ///   - Calls plugin_runtime.reload_plugin() to refresh in-memory dispatch table
     pub async fn activate(&self, actor: &AuthUser, slug: &str) -> Result<Plugin, AppError> {
         PermissionChecker::can_manage_plugins(actor)?;
@@ -217,10 +253,11 @@ impl PluginUseCase {
             self.register_hooks_from_manifest(&plugin).await?;
         }
 
-        // Register UI slots (Tier 3 only — manifest declares ui_slots)
+        // Register UI slots from the manifest's [ui_slots.*] sections. Runs for every
+        // tier — in practice Script plugins are the ones that declare them.
         self.register_ui_slots_from_manifest(&plugin).await?;
 
-        // Tier 1: register webhooks from manifest [[webhooks]] sections
+        // Tier 1: register webhooks from manifest `[[webhooks]]` sections
         if plugin.tier == PluginTier::Manifest {
             self.register_manifest_webhooks(&plugin).await?;
         }
@@ -289,9 +326,7 @@ impl PluginUseCase {
         PermissionChecker::can_manage_plugins(actor)?;
 
         if slug != confirm_slug {
-            return Err(AppError::unprocessable(
-                "Confirmation slug does not match plugin slug",
-            ));
+            return Err(AppError::invalid("confirmation_slug_mismatch"));
         }
 
         let plugin = self
@@ -324,7 +359,12 @@ impl PluginUseCase {
                 for key in keys {
                     match self.stored_files.decrement_ref(&key).await {
                         Ok(0) => {
-                            let _ = self.jobs.enqueue(ForumJob::GcStorageKey { key }).await;
+                            // Last reference gone. A dropped enqueue leaks the blob
+                            // permanently: this loop is the only thing that ever
+                            // references plugin media, and it will not run again.
+                            if let Err(e) = self.jobs.enqueue(ForumJob::GcStorageKey { key: key.clone() }).await {
+                                tracing::warn!(plugin = %slug, key = %key, error = ?e, "could not enqueue plugin media for collection; blob is orphaned");
+                            }
                         }
                         Ok(_) => {}
                         Err(e) => tracing::warn!(plugin = %slug, key = %key, error = ?e, "Failed to dereference plugin media during uninstall"),
@@ -400,23 +440,36 @@ impl PluginUseCase {
         }
 
         if !validate_image_content_type(&content_type) || !validate_image_magic(&data) {
-            return Err(AppError::unprocessable(
-                "media must be jpeg, png, webp, or gif",
-            ));
+            return Err(AppError::invalid("media_invalid_type"));
         }
         if data.len() > MAX_PLUGIN_MEDIA_BYTES {
             return Err(AppError::unprocessable(&format!(
                 "media exceeds {} MB limit",
-                MAX_PLUGIN_MEDIA_BYTES / (1024 * 1024)
+                as_mb(MAX_PLUGIN_MEDIA_BYTES)
             )));
         }
 
+        // No crop: a plugin's markup decides its own layout, and this API
+        // carries no way for it to say what framing it wanted.
+        let (data, content_type) = crate::image_pipeline::apply(
+            self.images.as_ref(),
+            data,
+            content_type,
+            crate::image_pipeline::ImageTarget::PluginMedia,
+            None,
+        )
+        .await?;
+
+        let size = data.len() as i64;
         let key = cas_key(&format!("plugin_{slug}"), &data, &content_type);
+        self.storage.put(&key, data, &content_type).await?;
         self.stored_files
-            .upsert_and_ref(&key, &content_type, &data, data.len() as i64, Some(actor.id))
+            .upsert_and_ref(&key, &content_type, size, Some(actor.id))
             .await?;
 
-        Ok(format!("/files/{key}"))
+        // Plugin media is referenced from plugin-authored markup that this app
+        // does not rewrite — same reasoning as post attachments.
+        Ok(crate::ports::file_url(&key))
     }
 
     // ─── Active UI Slots (public — no auth, for frontend SSR) ─────────────────
@@ -452,7 +505,7 @@ impl PluginUseCase {
             return Err(AppError::NotFound);
         }
         if slot_name.trim().is_empty() {
-            return Err(AppError::unprocessable("Slot name cannot be empty"));
+            return Err(AppError::invalid("slot_name_required"));
         }
 
         self.plugins.update_ui_slot(slot_id, slot_name, load_order).await
@@ -498,7 +551,7 @@ impl PluginUseCase {
     async fn register_ui_slots_from_manifest(&self, plugin: &Plugin) -> Result<(), AppError> {
         self.plugins.delete_ui_slots_for_plugin(plugin.id).await?;
 
-        let slots = manifest_ui_slots(&plugin.manifest, plugin.id);
+        let slots = manifest_ui_slots(&plugin.manifest, plugin.id, &plugin.slug);
         for slot_data in slots {
             self.plugins.create_ui_slot(slot_data).await?;
         }
@@ -679,7 +732,11 @@ fn manifest_schema_tables(manifest: &serde_json::Value) -> Vec<String> {
 }
 
 /// Extract UI slot declarations from manifest ui_slots table.
-fn manifest_ui_slots(manifest: &serde_json::Value, plugin_id: Uuid) -> Vec<NewPluginUiSlot> {
+fn manifest_ui_slots(
+    manifest: &serde_json::Value,
+    plugin_id: Uuid,
+    plugin_slug: &str,
+) -> Vec<NewPluginUiSlot> {
     let ui_slots_obj = match manifest.get("ui_slots").and_then(|v| v.as_object()) {
         Some(obj) => obj,
         None => return vec![],
@@ -690,7 +747,9 @@ fn manifest_ui_slots(manifest: &serde_json::Value, plugin_id: Uuid) -> Vec<NewPl
         .enumerate()
         .filter_map(|(i, (slot_name, slot_def))| {
             let component = slot_def.get("component")?.as_str()?;
-            let custom_element_tag = slot_name_to_element_tag(slot_name);
+            // Same function the repository derives with on read, so the stored
+            // column and what the page actually renders cannot disagree.
+            let custom_element_tag = ui_slot_element_tag(plugin_slug, slot_name);
             let props: Vec<String> = slot_def
                 .get("props")
                 .and_then(|p| p.as_array())
@@ -713,6 +772,34 @@ fn manifest_ui_slots(manifest: &serde_json::Value, plugin_id: Uuid) -> Vec<NewPl
         .collect()
 }
 
+/// Builds the starting config from `config_schema.properties.*.default`.
+///
+/// **One level deep**: a nested `default` would have to merge into the parent's
+/// own, and two sources writing one path is how a seeded config disagrees with
+/// itself. A structured starting value is declared whole, on its field.
+///
+/// A property without a `default` stays ABSENT, not `null` — to a plugin
+/// reading `Ferum.config.x` those are different answers.
+fn config_defaults_from_schema(manifest: &serde_json::Value) -> serde_json::Value {
+    let properties = manifest
+        .get("config_schema")
+        .and_then(|s| s.get("properties"))
+        .and_then(|p| p.as_object());
+
+    let Some(properties) = properties else {
+        return serde_json::json!({});
+    };
+
+    let seeded: serde_json::Map<String, serde_json::Value> = properties
+        .iter()
+        .filter_map(|(name, prop)| {
+            prop.get("default").map(|d| (name.clone(), d.clone()))
+        })
+        .collect();
+
+    serde_json::Value::Object(seeded)
+}
+
 /// Resolve `{{config.field_name}}` templates against the plugin's config JSON.
 fn resolve_config_template(template: &str, config: &serde_json::Value) -> String {
     let mut result = template.to_string();
@@ -727,12 +814,10 @@ fn resolve_config_template(template: &str, config: &serde_json::Value) -> String
     result
 }
 
-/// Derive a custom element tag name from a slot name.
-/// e.g. "thread.below_posts" → "ferum-slot-thread-below-posts"
-fn slot_name_to_element_tag(slot_name: &str) -> String {
-    let sanitized = slot_name.replace('.', "-").replace('_', "-");
-    format!("ferum-slot-{}", sanitized)
-}
+// The tag-naming rule moved to `ferum_domain::models::plugin::ui_slot_element_tag`
+// so the write path here and the repository's read path share one definition —
+// and so the slug could be folded into the name, which is what lets two plugins
+// occupy the same slot.
 
 /// Validate a config JSON value against a JSON Schema object.
 /// Returns UnprocessableEntity on validation failure.
